@@ -63,10 +63,11 @@ from starlette.routing import Route
 from starlette.types import Scope
 
 from lumoauth_fastmcp._asgi import LumoAuthHttpMiddleware, current_request_auth
+from lumoauth_fastmcp._jit import JitTokenClaims, org_id_from_issuer, verify_jit_token
 from lumoauth_fastmcp._registration import DEFAULT_DPOP_ALGS, Registration, fetch_registration
 from lumoauth_fastmcp._resource import matching_audiences, origin_of, same_resource
 from lumoauth_fastmcp.caller import LumoAccessToken
-from lumoauth_fastmcp.checks import scope_covered
+from lumoauth_fastmcp.checks import JIT_TOKEN_ERROR_CLAIM, scope_covered
 
 __all__ = ["LumoAuthProvider", "DEFAULT_LUMOAUTH_URL"]
 
@@ -105,6 +106,9 @@ class LumoAuthProvider(AuthProvider):
     ``issuer``                  ``LUMOAUTH_ISSUER``
     ``client_id``               ``LUMOAUTH_MCP_CLIENT_ID``
     ``client_secret``           ``LUMOAUTH_MCP_CLIENT_SECRET``
+    ``agent_token``             ``LUMOAUTH_AGENT_TOKEN``
+    ``agent_client_id``         ``AGENT_CLIENT_ID``
+    ``agent_client_secret``     ``AGENT_CLIENT_SECRET``
     ==========================  ==============================
 
     Args:
@@ -130,6 +134,10 @@ class LumoAuthProvider(AuthProvider):
             the registration's *Require DPoP* switch.
         client_id, client_secret: The MCP server's own OAuth client, used
             only by :meth:`tool_policy` to ask LumoAuth about tools.
+        agent_token, agent_client_id, agent_client_secret: The agent that
+            this server acts as for :meth:`vault` (Token Vault gives tokens
+            to agents only): a fixed agent credential such as an ``agk_``
+            key, or the agent's client credentials (token renewed).
         resource_name, resource_documentation: Extra metadata fields.
         registration: The registration document (or a
             :class:`Registration`) to use instead of fetching it.
@@ -164,6 +172,8 @@ class LumoAuthProvider(AuthProvider):
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
         agent_token: Optional[str] = None,
+        agent_client_id: Optional[str] = None,
+        agent_client_secret: Optional[str] = None,
         resource_name: Optional[str] = None,
         resource_documentation: Optional[str] = None,
         registration: Optional[Union[Registration, Mapping[str, Any]]] = None,
@@ -235,6 +245,11 @@ class LumoAuthProvider(AuthProvider):
             client_secret or env.get("LUMOAUTH_MCP_CLIENT_SECRET") or None
         )
         self.agent_token: Optional[str] = agent_token or env.get("LUMOAUTH_AGENT_TOKEN") or None
+        # The same variables as the agent SDKs (lumoauth, @lumoauth/agent).
+        self.agent_client_id: Optional[str] = agent_client_id or env.get("AGENT_CLIENT_ID") or None
+        self.agent_client_secret: Optional[str] = (
+            agent_client_secret or env.get("AGENT_CLIENT_SECRET") or None
+        )
 
         self._fetch = fetch
         self._verify_tls = verify_tls
@@ -343,7 +358,11 @@ class LumoAuthProvider(AuthProvider):
                     claims.claims["authorization_details"] = merged
                     claims.claims["jit"] = True
                 except LumoAuthError as exc:
-                    logger.info("Ignored invalid X-LumoAuth-Jit-Token: %s", exc)
+                    # The request stays authenticated by its access token; a
+                    # JIT check then refuses the tool and names this reason.
+                    reason = exc.message if isinstance(exc, LumoAuthTokenError) else str(exc)
+                    claims.claims[JIT_TOKEN_ERROR_CLAIM] = reason
+                    logger.info("Ignored invalid X-LumoAuth-Jit-Token: %s", reason)
 
         scopes = list(claims.scopes)
         # Server-wide required scopes are checked by exact match downstream;
@@ -355,27 +374,28 @@ class LumoAuthProvider(AuthProvider):
         ]
         return LumoAccessToken.from_claims(token, claims, resource=self.resource or "", scopes=scopes)
 
-    def _verify_jit_token(self, jit_token: str, caller_claims: AccessTokenClaims) -> AccessTokenClaims:
-        """Verify an accompanying ``X-LumoAuth-Jit-Token`` against the org JWKS and caller subject."""
-        unverified_aud = _unverified_payload(jit_token).get("aud")
-        resource_matches = matching_audiences(unverified_aud, self.resource or "")
-        issuer_matches = matching_audiences(unverified_aud, self.issuer)
-        target_aud = (
-            resource_matches[0]
-            if resource_matches
-            else (issuer_matches[0] if issuer_matches else (self.resource or self.issuer))
-        )
-        verifier = self._verifier_for(target_aud, require_dpop_override=False)
-        jit_claims = verifier.verify(jit_token, dpop=None)
-        allowed_subjects = {caller_claims.sub}
-        if caller_claims.actor:
-            allowed_subjects.add(caller_claims.actor)
-        if jit_claims.sub not in allowed_subjects:
+    def _verify_jit_token(self, jit_token: str, caller_claims: AccessTokenClaims) -> JitTokenClaims:
+        """Verify an accompanying ``X-LumoAuth-Jit-Token`` as LumoAuth issues it.
+
+        A JWT for the organization (``aud`` = its slug), signed with its keys
+        and bound to this caller; the rules are in :mod:`lumoauth_fastmcp._jit`.
+        """
+        org_id = self.org_id or org_id_from_issuer(self.issuer)
+        if not org_id:
             raise LumoAuthTokenError(
-                "JIT token subject does not match the MCP caller",
-                code="TOKEN_SUBJECT_MISMATCH",
+                "set LUMOAUTH_ORG_ID: the organization is the audience of JIT tokens",
+                "JIT_TOKEN_INVALID",
             )
-        return jit_claims
+        # The access token was just verified, so the key cache exists.
+        jwks = self._jwks or self._verifier_for(self.resource or self.issuer).jwks
+        return verify_jit_token(
+            jit_token,
+            issuer=self.issuer,
+            org_id=org_id,
+            jwks=jwks,
+            caller=caller_claims,
+            clock_skew=self._clock_skew,
+        )
 
     # ── Verification (also usable from custom routes) ──────────────────
 
@@ -531,12 +551,14 @@ class LumoAuthProvider(AuthProvider):
 
         if not options and self._vault_client is not None:
             return self._vault_client
+        # Token Vault answers agents only: the agent credentials, never the
+        # MCP server's own client (client_id/client_secret are for the policy).
         defaults: Dict[str, Any] = {
             "issuer": self.issuer,
             "agent_token": self.agent_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "org_id": self.org_id,
+            "client_id": self.agent_client_id,
+            "client_secret": self.agent_client_secret,
+            "org_id": self.org_id or org_id_from_issuer(self.issuer),
             "lumoauth_url": self.lumoauth_url,
             "verify_tls": self._verify_tls,
         }

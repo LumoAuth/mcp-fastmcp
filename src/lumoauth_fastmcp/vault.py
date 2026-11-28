@@ -101,7 +101,22 @@ def _parse_expiry_epoch(expires_at: Optional[str], default_ttl: float) -> float:
 
 
 class LumoVaultClient:
-    """Client for retrieving outbound SaaS tokens from LumoAuth's Token Vault."""
+    """Client for retrieving outbound SaaS tokens from LumoAuth's Token Vault.
+
+    LumoAuth gives vault tokens to agents only, and only to the agent's full
+    credential (a token narrowed with ``scope`` is refused). So the MCP server
+    acts as an agent, with one of:
+
+    - ``token_provider``: a function that returns a current agent token;
+    - ``agent_token``: a fixed agent credential, such as an ``agk_`` key
+      (``LUMOAUTH_AGENT_TOKEN``);
+    - ``client_id`` + ``client_secret``: the agent's client credentials
+      (``AGENT_CLIENT_ID`` / ``AGENT_CLIENT_SECRET``). The token is asked
+      for without ``scope`` and renewed before it expires.
+
+    The MCP server's own client (``LUMOAUTH_MCP_CLIENT_ID``) is for the
+    per-tool policy and cannot fetch vault tokens.
+    """
 
     def __init__(
         self,
@@ -128,17 +143,21 @@ class LumoVaultClient:
         elif agent_token:
             self._token_provider = lambda: agent_token
         elif client_id and client_secret and org_id:
+            # The agent's client credentials. No scope: LumoAuth then grants
+            # all of the agent's capabilities, the full credential that the
+            # vault asks for.
             self._tokens_helper = ClientCredentialsToken(
                 LumoAuth(base_url=lumoauth_url, org_id=org_id),
                 client_id,
                 client_secret,
-                scopes=("vault:token", "mcp:authorize"),
+                scopes=(),
             )
             self._token_provider = self._tokens_helper
         else:
             raise LumoAuthConfigError(
-                "Token Vault access requires an agent token (agent_token= or LUMOAUTH_AGENT_TOKEN) "
-                "or MCP client credentials (LUMOAUTH_MCP_CLIENT_ID and LUMOAUTH_MCP_CLIENT_SECRET)."
+                "Token Vault gives tokens to agents only: set AGENT_CLIENT_ID and AGENT_CLIENT_SECRET "
+                "(the agent that this server acts as), or LUMOAUTH_AGENT_TOKEN, or pass token_provider=. "
+                "The MCP client credentials (LUMOAUTH_MCP_CLIENT_ID) are for the per-tool policy only."
             )
 
         self._cache: Dict[Tuple[str, str], Tuple[float, VaultToken]] = {}

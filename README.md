@@ -196,7 +196,15 @@ Your browser opens on the LumoAuth sign-in page. After you sign in and approve, 
 
 <br>
 
-Use the same application:
+Claude Code needs no application. It identifies itself with its [Client ID Metadata Document](https://docs.lumoauth.dev/mcp/client-id-metadata-documents), which LumoAuth reads when you sign in. This works while **Client ID metadata documents (CIMD)** is on for your organization, which is the default (**Security → Sign-in settings → Platform security**):
+
+```bash
+claude mcp add --transport http invoices http://localhost:8000/mcp
+
+claude mcp login invoices
+```
+
+When your organization has CIMD off, use the application from above instead:
 
 ```bash
 claude mcp add --transport http \
@@ -215,7 +223,7 @@ invoices: http://localhost:8000/mcp (HTTP) - ✔ Connected
 
 </details>
 
-Other MCP clients connect the same way if they let you set a client ID and a callback port. [Troubleshooting](#troubleshooting) explains the errors that you may see.
+Other MCP clients connect the same way: with a metadata document, or with a client ID and a callback port. [Troubleshooting](#troubleshooting) explains the errors that you may see.
 
 ### Before you go to production
 
@@ -268,6 +276,7 @@ def list_invoices() -> list[dict]:
 | `caller.is_agent`, `caller.agent_id` | `True` for an AI agent, and its `agt_…` ID |
 | `caller.is_delegated`, `caller.actor` | `True` when an agent acts on behalf of the user `caller.sub` |
 | `caller.scopes`, `caller.capabilities` | Granted OAuth scopes and agent capabilities |
+| `caller.is_dpop_bound`, `caller.dpop_thumbprint` | `True` when the token is bound to a DPoP key, and the key's JWK SHA-256 thumbprint (`cnf.jkt`, RFC 7638), else `None` |
 | `caller.is_jit`, `caller.authorization_details` | `True` when the caller holds a Just-in-Time (RFC 9396) approval, and its granted details |
 | `caller.traceparent`, `caller.trace_id` | The validated W3C `traceparent` header and 32-character trace ID of the request |
 
@@ -307,6 +316,8 @@ mcp = FastMCP(
 
 **Why it is useful:** Some tools—such as refunding an invoice, wiring money, or deleting a production database—are too risky for an AI agent to run with a standing token alone. With Just-in-Time (JIT) authorization (RFC 9396 Rich Authorization Requests), your tool requires a short-lived approval for that specific action or record. When an agent calls the tool without one, the server rejects the call with an `insufficient_authorization_details` hint telling the agent exactly what approval to ask a human for (for example, via Slack or mobile push).
 
+The hint is one `authorization_details` object, the shape that `POST /jit/request` takes. The error carries it in `authorization_details_hint`, in the `Insufficient-Authorization-Details` value (base64 JSON) and in its text (`authorization_details_hint={…}`). When more than one approval is missing, the hint names the first one; the agent asks for it, calls again, and gets the next one.
+
 ### Guarding a tool with `require_jit` and `ensure_jit`
 
 Use `require_jit()` on `@mcp.tool(auth=...)` for static action requirements, and `ensure_jit()` inside the tool body when the required `identifier` or `locations` depend on the runtime arguments passed to the tool:
@@ -341,9 +352,25 @@ mcp = FastMCP(
 
 ### How clients send a JIT token
 
-A client can present its JIT approval in two ways:
-1. Directly inside the MCP access token (`authorization_details` or `permissions.authorization_details`).
-2. Alongside its normal MCP token in the `X-LumoAuth-Jit-Token` HTTP header. `LumoAuthProvider` verifies the JIT token's signature, expiry, and issuer against your organization's JWKS, confirms that its `sub` matches the MCP caller (`caller.sub` or `caller.actor`), and merges its `authorization_details` into `current_caller().authorization_details`.
+The agent asks LumoAuth for the approval (`POST /jit/request`), a person approves it, and the agent gets the JIT token (`POST /jit/request/{id}/token`, `JITContext.get_token()` in the `lumoauth` package). It sends that token with its normal MCP access token, in the `X-LumoAuth-Jit-Token` header:
+
+```http
+Authorization: Bearer <MCP access token>
+X-LumoAuth-Jit-Token: <JIT token>
+```
+
+`LumoAuthProvider` accepts the JIT token only when all of these are true:
+
+- It is a JWT with `typ: JWT`, signed with a key of your organization (RS*, PS* or ES*).
+- Its `iss` is your organization's issuer, and its `aud` is your organization's slug. Set `LUMOAUTH_ORG_ID` when you configure only the issuer of a custom domain.
+- It has `jit: true` and has not expired.
+- It belongs to the caller: its `sub` is the caller's `sub`, and the agent that it names (`permissions.agent_id`) is the caller's agent (`act.sub` of a delegated token, else `sub`).
+
+Then its `permissions.authorization_details` are added to `current_caller().authorization_details`. A JIT token that fails a check is ignored. The JIT check of the tool then refuses the call, and its error ends with the reason, for example `The X-LumoAuth-Jit-Token header was not accepted: the JIT token has expired.`
+
+The provider checks the token locally. LumoAuth can revoke a JIT token before it expires, for example when the agent completes its task. A JIT token lives 15 minutes at most. For an action with consequences, also ask [token introspection](https://docs.lumoauth.dev/agents/jit#validate-a-jit-token-in-your-api) in the tool.
+
+`authorization_details` are also read from the MCP access token itself. LumoAuth does not issue MCP access tokens with them today, so the header is the way to send an approval.
 
 ## Calling third-party APIs with Token Vault
 
@@ -351,7 +378,18 @@ A client can present its JIT approval in two ways:
 
 ### Fetching a token with `auth.vault_token()`
 
-Set `LUMOAUTH_AGENT_TOKEN` (or `LUMOAUTH_MCP_CLIENT_ID` and `LUMOAUTH_MCP_CLIENT_SECRET`), then call `auth.vault_token(connection_id)` inside your tool:
+LumoAuth gives vault tokens to agents only. So your MCP server acts as an agent of your organization:
+
+1. Open **AI Agents → Agents**, click **Register agent**, and choose the identity type **Client ID and secret**. Copy the agent's client ID (`agt_…`) and secret. For connections where each user links an account, switch on **May act on behalf of users**. Each user then allows this agent on their linked account.
+2. On the connection, under **Agent access**, select this agent.
+3. Give the server the agent's credentials, in one of these ways:
+   - `AGENT_CLIENT_ID` and `AGENT_CLIENT_SECRET` (or `agent_client_id=` / `agent_client_secret=`): the provider asks for the agent's token and renews it before it expires. These are the same variables as in the `lumoauth` package.
+   - `auth.vault(token_provider=...)`: a function that returns a current agent token, for example from your own `LumoAuthAgent`.
+   - `LUMOAUTH_AGENT_TOKEN` (or `agent_token=`): a fixed credential, such as the agent's `agk_` API key. An access token in this variable stops working when it expires.
+
+The server's own client (`LUMOAUTH_MCP_CLIENT_ID`) is for the per-tool policy and cannot fetch vault tokens. A token narrowed with `scope` cannot either: the provider asks for the agent's token without `scope`.
+
+Then call `auth.vault_token(connection_id)` inside your tool:
 
 ```python
 import requests
@@ -463,8 +501,9 @@ Every argument is optional and falls back to an environment variable.
 | `resource` | `LUMOAUTH_MCP_RESOURCE` | from the registration |
 | `lumoauth_url` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` |
 | `issuer` | `LUMOAUTH_ISSUER` | `{lumoauth_url}/orgs/{org_id}/api/v1` (set it for a custom domain) |
-| `client_id`, `client_secret` | `LUMOAUTH_MCP_CLIENT_ID`, `LUMOAUTH_MCP_CLIENT_SECRET` | for `tool_policy()` and `vault_token()` |
-| `agent_token` | `LUMOAUTH_AGENT_TOKEN` | agent bearer token for `vault_token()` (optional when client credentials are set) |
+| `client_id`, `client_secret` | `LUMOAUTH_MCP_CLIENT_ID`, `LUMOAUTH_MCP_CLIENT_SECRET` | the server's own client, for `tool_policy()` |
+| `agent_client_id`, `agent_client_secret` | `AGENT_CLIENT_ID`, `AGENT_CLIENT_SECRET` | the agent that the server acts as for `vault_token()`; its token is renewed |
+| `agent_token` | `LUMOAUTH_AGENT_TOKEN` | a fixed agent credential (`agk_` key) for `vault_token()` |
 | `base_url` | | origin of the Resource URI |
 | `required_scopes` | | none |
 | `scopes_supported` | | the registration's basic scopes |

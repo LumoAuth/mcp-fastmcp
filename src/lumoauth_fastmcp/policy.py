@@ -52,6 +52,7 @@ from lumoauth_fastmcp.caller import current_caller
 from lumoauth_fastmcp.checks import (
     InsufficientAuthorizationDetailsError,
     _normalize_required_details,
+    jit_token_error,
     missing_authorization_details,
 )
 
@@ -340,7 +341,7 @@ class LumoToolPolicy(Middleware):
         if jit_required:
             missing = missing_authorization_details(jit_required, caller.authorization_details)
             if missing:
-                err = InsufficientAuthorizationDetailsError(missing)
+                err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(caller))
                 state = current_request_auth.get()
                 if state is not None:
                     state.jit_failure = err

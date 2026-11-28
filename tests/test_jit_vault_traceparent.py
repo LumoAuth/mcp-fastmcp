@@ -18,6 +18,7 @@ from conftest import (
     RESOURCE,
     SERVER_ID,
     call_tool,
+    make_jit_token,
     make_provider,
     make_token,
     rpc,
@@ -179,7 +180,8 @@ def test_require_jit_and_ensure_jit_with_jit_token_header():
 
     app = mcp.http_app(path="/mcp", json_response=True, stateless_http=True)
     with TestClient(app, base_url=ORIGIN) as client:
-        base_token = make_token({"sub": "user-123"})
+        # An agent (agt_42) acting for user-123.
+        base_token = make_token({"sub": "user-123", "act": {"sub": "agent_agt_42"}})
 
         # 1. Without JIT grant, tool is hidden in tools/list and denied on tools/call
         list_resp = rpc(
@@ -189,23 +191,20 @@ def test_require_jit_and_ensure_jit_with_jit_token_header():
         )
         assert [t["name"] for t in list_resp.json()["result"]["tools"]] == []
 
-        # 2. With a valid X-LumoAuth-Jit-Token for inv_42, tool is visible and succeeds for inv_42
-        jit_token = make_token(
-            {
-                "sub": "user-123",
-                "aud": ISSUER,
-                "jit": True,
-                "permissions": {
-                    "jit_request_id": "jit_1",
-                    "authorization_details": [
-                        {
-                            "type": "payment_initiation",
-                            "actions": ["refund"],
-                            "identifier": "inv_42",
-                        }
-                    ],
-                },
-            }
+        # 2. With the JIT token that LumoAuth issued for this caller and inv_42,
+        #    the tool is visible and succeeds for inv_42
+        jit_token = make_jit_token(
+            {"sub": "user-123"},
+            permissions={
+                "act": {"sub": "agent_agt_42"},
+                "authorization_details": [
+                    {
+                        "type": "payment_initiation",
+                        "actions": ["refund"],
+                        "identifier": "inv_42",
+                    }
+                ],
+            },
         )
         headers = {
             "Authorization": f"Bearer {base_token}",
@@ -228,20 +227,33 @@ def test_require_jit_and_ensure_jit_with_jit_token_header():
         assert "insufficient_authorization_details" in err_text
         assert "inv_99" in err_text
 
-        # 4. A JIT token belonging to a different subject is ignored
-        other_jit = make_token(
-            {
-                "sub": "user-other",
-                "jit": True,
-                "authorization_details": [{"type": "payment_initiation", "actions": ["refund"]}],
-            }
-        )
+        # 4. The same approval sent by another caller is ignored
         list_resp3 = rpc(
             client,
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-            {"Authorization": f"Bearer {base_token}", "X-LumoAuth-Jit-Token": other_jit},
+            {"Authorization": f"Bearer {make_token({'sub': 'user-123'})}", "X-LumoAuth-Jit-Token": jit_token},
         )
         assert [t["name"] for t in list_resp3.json()["result"]["tools"]] == []
+
+        # 5. A token that LumoAuth never issues as an approval (an at+jwt
+        #    access token with authorization_details) is ignored
+        access_as_jit = make_token(
+            {
+                "sub": "user-123",
+                "aud": "acme",
+                "jit": True,
+                "permissions": {
+                    "agent_id": "agt_42",
+                    "authorization_details": [{"type": "payment_initiation", "actions": ["refund"]}],
+                },
+            }
+        )
+        list_resp4 = rpc(
+            client,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+            {"Authorization": f"Bearer {base_token}", "X-LumoAuth-Jit-Token": access_as_jit},
+        )
+        assert [t["name"] for t in list_resp4.json()["result"]["tools"]] == []
 
 
 def test_policy_jit_surfaces_insufficient_authorization_details():
@@ -375,3 +387,56 @@ def test_provider_vault_token_inside_tool_and_caching():
         assert result2["user_id"] is None
         assert len(calls) == 2
         assert calls[1][3] == {}
+
+
+# ── Token Vault credentials: agents only ─────────────────────────────
+
+
+def _vault_ok(calls: List[Dict[str, str]]):
+    def request(method: str, url: str, headers: Dict[str, str], payload: Optional[Dict[str, Any]]):
+        calls.append(headers)
+        return 200, {"access_token": "gho_1", "token_type": "Bearer", "expires_at": None, "scopes": []}
+
+    return request
+
+
+def test_vault_refuses_the_mcp_servers_own_client_with_a_clear_error(no_lumoauth_env):
+    provider = make_provider(client_id="srv", client_secret="shh")
+    with pytest.raises(Exception) as info:
+        provider.vault()
+    message = str(info.value)
+    assert "agents only" in message
+    assert "AGENT_CLIENT_ID" in message
+    assert "per-tool policy only" in message
+
+
+def test_vault_uses_the_agents_client_credentials_without_scope(no_lumoauth_env, monkeypatch):
+    asked: List[Dict[str, Any]] = []
+
+    def client_credentials(self, client_id, client_secret=None, scopes=None, dpop=None, **kwargs):
+        asked.append({"client_id": client_id, "client_secret": client_secret, "scopes": scopes})
+        return {"access_token": f"agent-token-{len(asked)}", "token_type": "Bearer", "expires_in": 3600}
+
+    from lumoauth.resources.auth import AuthResource
+
+    monkeypatch.setattr(AuthResource, "client_credentials", client_credentials)
+    monkeypatch.setenv("AGENT_CLIENT_ID", "agt_vault")
+    monkeypatch.setenv("AGENT_CLIENT_SECRET", "agent-secret")
+    # The MCP client is set too: it must not be used for the vault.
+    provider = make_provider(client_id="srv", client_secret="shh")
+    calls: List[Dict[str, str]] = []
+    vault = provider.vault(request_fn=_vault_ok(calls), cache_ttl=0)
+    vault.get_token("conn_github", user_id="user-1")
+    vault.get_token("conn_github", user_id="user-1")
+    assert asked == [{"client_id": "agt_vault", "client_secret": "agent-secret", "scopes": []}]
+    assert [h["Authorization"] for h in calls] == ["Bearer agent-token-1", "Bearer agent-token-1"]
+
+
+def test_vault_token_provider_is_asked_every_time(no_lumoauth_env):
+    tokens = iter(["agk_a", "agk_b"])
+    provider = make_provider()
+    calls: List[Dict[str, str]] = []
+    vault = provider.vault(token_provider=lambda: next(tokens), request_fn=_vault_ok(calls), cache_ttl=0)
+    vault.get_token("conn_github")
+    vault.get_token("conn_github")
+    assert [h["Authorization"] for h in calls] == ["Bearer agk_a", "Bearer agk_b"]

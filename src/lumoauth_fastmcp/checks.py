@@ -143,13 +143,28 @@ def require_user(*, allow_delegation: bool = False) -> AuthCheck:
 
 # ── JIT / RFC 9396 Rich Authorization Requests (RAR) ─────────────────
 
+#: Claim under which the provider records why the request's
+#: ``X-LumoAuth-Jit-Token`` was not accepted (never a token claim).
+JIT_TOKEN_ERROR_CLAIM = "_jit_token_error"
+
+
+def jit_token_error(claims: Optional[Any]) -> Optional[str]:
+    """Why the caller's ``X-LumoAuth-Jit-Token`` was refused, or ``None``."""
+    raw = getattr(claims, "claims", None)
+    value = raw.get(JIT_TOKEN_ERROR_CLAIM) if isinstance(raw, Mapping) else None
+    return value if isinstance(value, str) and value else None
+
 
 class InsufficientAuthorizationDetailsError(AuthorizationError):
     """Raised when a tool or route requires RFC 9396 ``authorization_details`` (JIT step-up).
 
     Matches LumoAuth's ``JitAuthorizationErrorSubscriber`` error format so
     self-escalating agents (via ``JITContext`` or ``agent.request_jit_permission``)
-    can read ``required_details`` / ``header_value`` and request human approval.
+    can read ``hint`` / ``header_value`` and request human approval: the hint
+    is ONE ``authorization_details`` object, which is what
+    ``POST /jit/request`` takes. When several entries are missing, the hint is
+    the first one and ``required_details`` lists them all; the agent asks for
+    one approval at a time.
     """
 
     error: str = "insufficient_authorization_details"
@@ -159,9 +174,15 @@ class InsufficientAuthorizationDetailsError(AuthorizationError):
         required_details: Sequence[Mapping[str, Any]],
         *,
         message: Optional[str] = None,
+        jit_token_error: Optional[str] = None,
     ) -> None:
+        #: Every missing entry.
         self.required_details: List[Dict[str, Any]] = [dict(item) for item in required_details]
-        hint_json = json.dumps(self.required_details, separators=(",", ":"))
+        #: The entry to ask for: ``authorization_details_hint``.
+        self.hint: Dict[str, Any] = (
+            dict(self.required_details[0]) if self.required_details else {"type": "unknown"}
+        )
+        hint_json = json.dumps(self.hint, separators=(",", ":"))
         self.header_value: str = base64.b64encode(hint_json.encode("utf-8")).decode("ascii")
         if message is None:
             types = ", ".join(str(d.get("type") or "unknown") for d in self.required_details)
@@ -169,6 +190,12 @@ class InsufficientAuthorizationDetailsError(AuthorizationError):
                 f"Authorization failed: insufficient_authorization_details "
                 f"(required: {types}; authorization_details_hint={hint_json})"
             )
+        if len(self.required_details) > 1:
+            message = f"{message} The hint is the first of {len(self.required_details)} missing approvals."
+        #: Why the request's ``X-LumoAuth-Jit-Token`` was not accepted, if it was refused.
+        self.jit_token_error = jit_token_error
+        if jit_token_error:
+            message = f"{message} The X-LumoAuth-Jit-Token header was not accepted: {jit_token_error}."
         super().__init__(message)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -176,7 +203,7 @@ class InsufficientAuthorizationDetailsError(AuthorizationError):
         return {
             "error": self.error,
             "error_description": str(self),
-            "authorization_details_hint": self.required_details,
+            "authorization_details_hint": self.hint,
             "Insufficient-Authorization-Details": self.header_value,
         }
 
@@ -313,7 +340,7 @@ def require_jit(
             return False
         missing = missing_authorization_details(required, claims.authorization_details)
         if missing:
-            err = InsufficientAuthorizationDetailsError(missing)
+            err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(claims))
             state = current_request_auth.get()
             if state is not None:
                 state.jit_failure = err
@@ -346,7 +373,7 @@ def ensure_jit(
         raise InsufficientAuthorizationDetailsError(required)
     missing = missing_authorization_details(required, claims.authorization_details)
     if missing:
-        err = InsufficientAuthorizationDetailsError(missing)
+        err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(claims))
         state = current_request_auth.get()
         if state is not None:
             state.jit_failure = err

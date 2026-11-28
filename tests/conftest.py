@@ -55,6 +55,60 @@ def make_token(claims: Optional[Dict[str, Any]] = None, *, header: Optional[Dict
     return f"{h}.{p}.{b64url_encode(sign(SIGNING_KEY, 'RS256', f'{h}.{p}'.encode()))}"
 
 
+_UNSET: Any = object()
+
+
+def make_jit_token(
+    claims: Optional[Dict[str, Any]] = None,
+    *,
+    permissions: Any = _UNSET,
+    header: Optional[Dict[str, Any]] = None,
+    key: Any = None,
+) -> str:
+    """A JIT token as LumoAuth issues it for an approved request
+    (``JwtService::generateJitToken``): ``typ: JWT``, ``aud`` = the
+    organization slug, the approval in ``permissions.authorization_details``.
+    Defaults: the agent ``agt_42`` on its own. ``permissions=None`` leaves the
+    claim out; a dict is merged into the defaults (a ``None`` value removes
+    that member). ``key`` signs with another key (a forgery)."""
+    now = int(time.time())
+    hdr: Dict[str, Any] = {"typ": "JWT", "alg": "RS256", "kid": "k1"}
+    hdr.update(header or {})
+    hdr = {k: v for k, v in hdr.items() if v is not None}
+    perms: Optional[Dict[str, Any]] = {
+        "jit_request_id": "jit_req_99",
+        "task_id": "task_1",
+        "agent_id": "agt_42",
+        "agent_name": "invoice-agent",
+        "risk_level": "high",
+        "authorization_details": [{"type": "payment_initiation", "actions": ["wire"]}],
+    }
+    if permissions is None:
+        perms = None
+    elif permissions is not _UNSET:
+        perms.update(permissions)
+        perms = {k: v for k, v in perms.items() if v is not None}
+    body: Dict[str, Any] = {
+        "iss": ISSUER,
+        "sub": "agent_agt_42",
+        "aud": "acme",
+        "iat": now - 5,
+        "nbf": now - 5,
+        "exp": now + 300,
+        "jti": f"jit-{now}-{id(claims)}",
+        "jit": True,
+        "task_id": "task_1",
+    }
+    if perms is not None:
+        body["permissions"] = perms
+    body.update(claims or {})
+    body = {k: v for k, v in body.items() if v is not None}
+    h = b64url_encode(json.dumps(hdr, separators=(",", ":")).encode())
+    p = b64url_encode(json.dumps(body, separators=(",", ":")).encode())
+    signer = key or SIGNING_KEY
+    return f"{h}.{p}.{b64url_encode(sign(signer, 'RS256', f'{h}.{p}'.encode()))}"
+
+
 def fake_fetch(url: str) -> Any:
     documents = {
         f"{ISSUER}/.well-known/openid-configuration": {
