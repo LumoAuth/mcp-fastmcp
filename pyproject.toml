@@ -43,7 +43,7 @@ dev = [
 
 [project.urls]
 Documentation = "https://docs.lumoauth.dev/mcp/server-implementation"
-Repository = "https://github.com/lumoauth/mcp-fastmcp"
+Repository = "https://github.com/LumoAuth/mcp-fastmcp"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lumoauth_fastmcp"]
