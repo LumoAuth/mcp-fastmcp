@@ -30,7 +30,7 @@ import threading
 import time
 from collections import OrderedDict
 from functools import partial
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import anyio
 import mcp_types as mt
@@ -61,6 +61,20 @@ __all__ = ["LumoToolPolicy", "ClientCredentialsToken", "DecisionCache"]
 logger = logging.getLogger("lumoauth.fastmcp")
 
 MCP_AUTHORIZE_SCOPE = "mcp:authorize"
+
+#: Who needs the grant for a tool when an agent acts for someone else.
+DelegatedCalls = Literal["agent", "both", "subject"]
+
+
+def _policy_subjects(caller: AccessTokenClaims, mode: DelegatedCalls) -> List[Tuple[str, str]]:
+    """Everyone whose grants a call of *caller* needs. All must be allowed."""
+    subject = ("agent" if caller.is_agent else "user", caller.sub)
+    actor = caller.actor
+    # Only an agent can act with grants of its own. Any other actor (for
+    # example, a client that acts for the person) leaves the subject in charge.
+    if mode == "subject" or not isinstance(actor, str) or not actor.startswith("agent_"):
+        return [subject]
+    return [("agent", actor), subject] if mode == "both" else [("agent", actor)]
 
 
 class ClientCredentialsToken:
@@ -163,6 +177,13 @@ class LumoToolPolicy(Middleware):
             A policy change in LumoAuth takes effect within this time.
         filter_list: Hide the tools a caller may not run from ``tools/list``.
         max_concurrency: Parallel decisions while filtering a list.
+        delegated_calls: Who needs the grant when an agent acts for someone
+            else (the token names the acting agent in ``act``). ``"agent"``
+            (default) asks about the acting agent, because it makes the call;
+            what the person allows is in the scopes of the token. ``"both"``
+            needs the grant for the acting agent and for the subject of the
+            token. ``"subject"`` asks about the subject only, so the agent is
+            not checked.
         client: A ready :class:`lumoauth.LumoAuth` client whose token
             provider yields the server's ``mcp:authorize`` token (tests).
 
@@ -185,7 +206,11 @@ class LumoToolPolicy(Middleware):
         max_concurrency: int = 8,
         jit: Optional[Mapping[str, Any]] = None,
         client: Optional[LumoAuth] = None,
+        delegated_calls: DelegatedCalls = "agent",
     ) -> None:
+        if delegated_calls not in ("agent", "both", "subject"):
+            raise LumoAuthConfigError("delegated_calls must be 'agent', 'both' or 'subject'")
+        self.delegated_calls = delegated_calls
         env = os.environ
         self.server_id = (
             server_id
@@ -236,16 +261,27 @@ class LumoToolPolicy(Middleware):
     # ── Decisions ─────────────────────────────────────────────────────
 
     async def is_allowed(self, caller: AccessTokenClaims, tool: str) -> bool:
-        """Whether LumoAuth lets *caller* run *tool* (cached, fails closed)."""
-        subject_type = "agent" if caller.is_agent else "user"
-        key = (subject_type, caller.sub, tool)
+        """Whether LumoAuth lets *caller* run *tool* (cached, fails closed).
+
+        When an agent acts for someone else, the question is about the agent
+        (see ``delegated_calls``).
+        """
+        tp = caller.traceparent or current_traceparent()
+        for subject_type, subject_id in _policy_subjects(caller, self.delegated_calls):
+            if not await self._subject_is_allowed(subject_type, subject_id, tool, tp):
+                return False
+        return True
+
+    async def _subject_is_allowed(
+        self, subject_type: str, subject_id: str, tool: str, tp: Optional[str]
+    ) -> bool:
+        key = (subject_type, subject_id, tool)
         cached = self.cache.get(key)
         if cached is not None:
             return cached
-        tp = caller.traceparent or current_traceparent()
         try:
             allowed = await anyio.to_thread.run_sync(
-                partial(self._decide, subject_type, caller.sub, tool, traceparent=tp)
+                partial(self._decide, subject_type, subject_id, tool, traceparent=tp)
             )
         except LumoAuthValidationError as exc:
             # A name LumoAuth cannot hold a policy for (too long, '/', ':' …).

@@ -175,6 +175,48 @@ def test_policy_asks_about_agents_as_agents(client_for):
     assert {call[1:3] for call in fake.calls} == {("agent", "agent_agt_9")}
 
 
+DELEGATED = {"sub": "user-1", "act": {"sub": "agent_agt_9", "act": {"sub": "agent_agt_7"}}}
+
+
+@pytest.mark.parametrize(
+    "mode, asked",
+    [
+        (None, {("agent", "agent_agt_9")}),
+        ("agent", {("agent", "agent_agt_9")}),
+        ("both", {("agent", "agent_agt_9"), ("user", "user-1")}),
+        ("subject", {("user", "user-1")}),
+    ],
+)
+def test_policy_asks_about_the_acting_agent_of_a_delegated_call(client_for, mode, asked):
+    fake = FakeMcp({"whoami", "refund"})
+    client = policy_client(client_for, fake, **({"delegated_calls": mode} if mode else {}))
+    assert list_tools(client, make_token(DELEGATED)) == ["refund", "whoami"]
+    assert {call[1:3] for call in fake.calls} == asked
+
+
+def test_policy_both_needs_the_grant_of_each(client_for):
+    class OnlyTheAgent(FakeMcp):
+        def authorize_tool(self, server_id, subject_type, subject_id, tool):
+            super().authorize_tool(server_id, subject_type, subject_id, tool)
+            return SimpleNamespace(allowed=subject_type == "agent")
+
+    token = make_token(DELEGATED)
+    assert list_tools(policy_client(client_for, OnlyTheAgent(set())), token) == ["refund", "whoami"]
+    assert list_tools(policy_client(client_for, OnlyTheAgent(set()), delegated_calls="both"), token) == []
+
+
+def test_policy_an_actor_that_is_no_agent_leaves_the_person_in_charge(client_for):
+    fake = FakeMcp({"whoami"})
+    client = policy_client(client_for, fake)
+    list_tools(client, make_token({"sub": "user-1", "act": {"sub": "client_abc"}}))
+    assert {call[1:3] for call in fake.calls} == {("user", "user-1")}
+
+
+def test_policy_refuses_an_unknown_mode(no_lumoauth_env):
+    with pytest.raises(Exception, match="delegated_calls"):
+        LumoToolPolicy(provider=make_provider(), client=SimpleNamespace(mcp=FakeMcp(set())), delegated_calls="user")
+
+
 def test_policy_decisions_are_cached(client_for):
     fake = FakeMcp({"whoami"})
     client = policy_client(client_for, fake)

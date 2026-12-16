@@ -7,7 +7,7 @@ import time
 
 import pytest
 from lumoauth.dpop import DpopKey, DpopProofSigner
-from lumoauth.errors import LumoAuthConfigError
+from lumoauth.errors import LumoAuthConfigError, LumoAuthNetworkError
 
 from conftest import (
     INITIALIZE,
@@ -167,6 +167,37 @@ def test_refused_tokens_get_the_real_reason(client_for, claims, reason):
     assert 'error="invalid_token"' in challenge
     assert reason in challenge
     assert f'resource_metadata="{METADATA_URL}"' in challenge
+
+
+def _unreachable_keys(url):
+    if url.endswith("/jwks.json") or "openid-configuration" in url:
+        raise LumoAuthNetworkError(f"[SSL: CERTIFICATE_VERIFY_FAILED] for {url}")
+    return fake_fetch(url)
+
+
+def test_unreadable_keys_are_a_503_without_details(client_for, caplog):
+    client = client_for(make_provider(fetch=_unreachable_keys))
+    with caplog.at_level("WARNING"):
+        response = rpc(client, INITIALIZE, bearer(make_token()))
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "temporarily_unavailable",
+        "error_description": "The access token cannot be checked right now.",
+    }
+    assert response.headers["cache-control"] == "no-store"
+    assert "www-authenticate" not in response.headers
+    assert "CERTIFICATE_VERIFY_FAILED" in caplog.text, "the cause is in the log"
+    # A request without a token still gets the challenge.
+    assert rpc(client, INITIALIZE, {}).status_code == 401
+
+
+def test_metadata_failures_show_no_details(client_for):
+    def down(url):
+        raise LumoAuthNetworkError(f"[SSL: CERTIFICATE_VERIFY_FAILED] for {url}")
+
+    response = client_for(make_provider(fetch=down)).get("/.well-known/oauth-authorization-server")
+    assert response.status_code == 502
+    assert "SSL" not in response.text and ISSUER not in response.text
 
 
 def test_wrong_token_type_is_refused(client_for):

@@ -497,8 +497,9 @@ class LumoAuthProvider(AuthProvider):
         try:
             metadata = await anyio.to_thread.run_sync(self._authorization_server_metadata)
         except LumoAuthError as exc:
+            logger.warning("LumoAuth metadata cannot be fetched: %s", exc)
             return JSONResponse(
-                {"error": "server_error", "error_description": f"cannot fetch LumoAuth metadata: {exc}"},
+                {"error": "server_error", "error_description": "The LumoAuth metadata cannot be fetched right now."},
                 status_code=502,
             )
         return JSONResponse(

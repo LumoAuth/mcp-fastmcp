@@ -244,6 +244,7 @@ LumoAuth is the authorization server. It shows the consent screen and issues acc
 
 - **Discovery.** The server publishes protected resource metadata at `/.well-known/oauth-protected-resource/...`. This document names your LumoAuth organization as the authorization server.
 - **Challenges.** A request without a valid token gets `401` with a `WWW-Authenticate` header that points to that document. The challenge names the scopes that the registration advertises. It also states the real reason when a token is rejected: expired, wrong audience, replayed DPoP proof, and so on.
+- **Outages.** When the signing keys cannot be read, no token is accepted. The answer is `503` `temporarily_unavailable`, and the cause is in your server's log.
 - **Verification.** Tokens are verified locally: signature against the organization's keys, issuer, audience, expiry, `at+jwt` type, and no portal test tokens. A DPoP-bound token must arrive with the `DPoP` scheme and a fresh proof for this request.
 - **Identity.** Tools get the verified caller: a user, an AI agent, or an agent acting for a user.
 
@@ -437,7 +438,7 @@ The server asks as itself. It never forwards the caller's token, which the MCP s
 **Every tool is denied until you grant it.** With the policy on and no grants, a caller gets an empty list of tools. Set it up once:
 
 1. **Create the server's own application.** Open **Applications**, click **New application** and choose **Machine to machine**. Copy the **Client ID** and the **Client secret**, which is shown only once.
-2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. The form also asks for a redirect URI, which this application does not use, so enter any `https://` URL. Click **Save configuration**.
+2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. Click **Save configuration**.
 3. **Connect it to the MCP server.** Edit the server. In the step **Who may connect and how**, select the application under **Per-tool authorization**.
 4. **Give the server its credentials**, then restart it:
 
@@ -446,7 +447,7 @@ The server asks as itself. It never forwards the caller's token, which the MCP s
    export LUMOAUTH_MCP_CLIENT_SECRET=...
    ```
 
-5. **Grant access.** Open **Relationships**. Under **Namespaces**, create the namespace that you need, with the relation `invoke`. Then, under **Tuples**, add one relationship for each grant:
+5. **Grant access.** Open **Relationships**. Under **Tuples**, add one relationship for each grant. The namespaces and the relation `invoke` exist already:
 
    | To grant | Object namespace | Object ID | Relation | Subject |
    |---|---|---|---|---|
@@ -454,6 +455,8 @@ The server asks as itself. It never forwards the caller's token, which the MCP s
    | One tool | `mcp_tool` | `mcp_0123456789abcdef01234567/refund` | `invoke` | `agent` and the agent's id |
 
 Relationships are part of the Fine-grained authorization add-on. Without it, every tool is denied.
+
+When an agent acts for a person, LumoAuth is asked about **the agent**, because the agent makes the call. What the person allows is in the scopes of the token. Use `tool_policy(delegated_calls="both")` to need a grant for the agent and for the person, or `"subject"` to check the person only.
 
 Decisions are cached for 30 seconds (`tool_policy(cache_ttl=...)`), so a change takes effect within that time. When LumoAuth cannot be reached, the tool is rejected.
 

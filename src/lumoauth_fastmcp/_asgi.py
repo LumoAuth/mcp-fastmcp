@@ -13,10 +13,13 @@ DPoP-bound (RFC 9449), whose check needs the request method, URL and
 3. On a 401/403 it rewrites the challenge: the ``DPoP`` scheme with
    ``algs`` when the server requires DPoP, and the real reason a token was
    refused instead of a generic message.
+4. When the signing keys cannot be read, it answers 503 in place of the 401:
+   no token is accepted, and the cause is in the log, not in the answer.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -148,6 +151,14 @@ def rewrite_challenge(
     return scheme + " " + ", ".join(f'{key}="{_quoted(params[key])}"' for key in ordered)
 
 
+_UNAVAILABLE_BODY = json.dumps(
+    {
+        "error": "temporarily_unavailable",
+        "error_description": "The access token cannot be checked right now.",
+    }
+).encode("ascii")
+
+
 class LumoAuthHttpMiddleware:
     """Pure ASGI middleware installed in front of FastMCP's authentication."""
 
@@ -186,8 +197,30 @@ class LumoAuthHttpMiddleware:
 
     def _send(self, send: Send, state: RequestAuth) -> Send:
         provider = self.provider
+        replaced = False
 
         async def wrapped(message: Message) -> None:
+            nonlocal replaced
+            if replaced:
+                return  # the rest of the 401 that the 503 stands in for
+            if (
+                message["type"] == "http.response.start"
+                and message.get("status") == 401
+                and state.failure is not None
+                and state.failure.code == "TOKEN_KEYS_UNAVAILABLE"
+            ):
+                # Not a verdict about the token: a 401 would tell the client to drop a good one.
+                replaced = True
+                dropped = (b"www-authenticate", b"content-type", b"content-length", b"cache-control")
+                kept = [(k, v) for (k, v) in message.get("headers") or [] if k.lower() not in dropped]
+                own = [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(_UNAVAILABLE_BODY)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                ]
+                await send({"type": "http.response.start", "status": 503, "headers": kept + own})
+                await send({"type": "http.response.body", "body": _UNAVAILABLE_BODY})
+                return
             if message["type"] == "http.response.start" and message.get("status") in (401, 403):
                 headers: List[Tuple[bytes, bytes]] = list(message.get("headers") or [])
                 for index, (key, value) in enumerate(headers):
