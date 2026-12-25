@@ -48,6 +48,7 @@ def caller_for(access_token: str, jit: Optional[str], provider=None):
     except LumoAuthTokenError as exc:
         claims.claims["_jit_token_error"] = exc.message
         return claims
+    claims.claims["_jit_authorization_details"] = list(jit_claims.authorization_details)
     claims.claims["authorization_details"] = list(jit_claims.authorization_details)
     claims.claims["jit"] = True
     return claims

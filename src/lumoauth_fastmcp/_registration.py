@@ -5,6 +5,11 @@ LumoAuth publishes each registered MCP server's protected resource metadata
 That public document carries everything a resource server needs from the
 registration: the Resource URI (the token audience), the advertised scopes
 and whether only DPoP-bound tokens are accepted.
+
+The provider reads the document at start-up and again while it runs (every
+60 seconds, with the request that finds it due), so a changed registration
+applies without a restart. With a server key the provider reads the richer
+``runtime/config`` instead; see :mod:`lumoauth_fastmcp._runtime`.
 """
 
 from __future__ import annotations
@@ -16,7 +21,13 @@ from urllib.parse import quote
 
 from lumoauth.errors import LumoAuthConfigError, LumoAuthNetworkError
 
-__all__ = ["DEFAULT_DPOP_ALGS", "Registration", "registration_url", "fetch_registration"]
+__all__ = [
+    "DEFAULT_DPOP_ALGS",
+    "Registration",
+    "RegistrationNotFound",
+    "registration_url",
+    "fetch_registration",
+]
 
 # The proof algorithms LumoAuth accepts (McpServer::DPOP_PROOF_ALGS).
 DEFAULT_DPOP_ALGS: Tuple[str, ...] = (
@@ -29,6 +40,15 @@ DEFAULT_DPOP_ALGS: Tuple[str, ...] = (
 Fetch = Callable[[str], Any]
 
 
+class RegistrationNotFound(LumoAuthConfigError):
+    """LumoAuth has no active MCP server with this id (HTTP 404).
+
+    At start-up the id or the organization is wrong. While the server runs,
+    the MCP server was switched off or deleted in LumoAuth. A custom ``fetch``
+    raises this class for a 404 to get the same handling.
+    """
+
+
 @dataclass(frozen=True)
 class Registration:
     """The parts of an MCP server registration that a resource server uses."""
@@ -39,6 +59,9 @@ class Registration:
     dpop_algs: Tuple[str, ...] = DEFAULT_DPOP_ALGS
     resource_name: Optional[str] = None
     resource_documentation: Optional[str] = None
+    #: The registration uses a setting that needs ``LUMOAUTH_MCP_SERVER_KEY``
+    #: (``lumoauth_server_key_required`` in the document).
+    server_key_required: bool = False
 
     @classmethod
     def from_metadata(cls, document: Mapping[str, Any]) -> "Registration":
@@ -63,6 +86,7 @@ class Registration:
             else DEFAULT_DPOP_ALGS,
             resource_name=name if isinstance(name, str) and name else None,
             resource_documentation=docs if isinstance(docs, str) and docs else None,
+            server_key_required=document.get("lumoauth_server_key_required") is True,
         )
 
 
@@ -103,7 +127,7 @@ def fetch_registration(
         raise LumoAuthNetworkError(f"cannot reach LumoAuth at {url}: {exc}", exc) from exc
 
     if response.status_code == 404:
-        raise LumoAuthConfigError(
+        raise RegistrationNotFound(
             f"LumoAuth has no active MCP server {server_id!r} at {issuer}. Check "
             "LUMOAUTH_MCP_SERVER_ID and LUMOAUTH_ORG_ID: the server id is shown on the "
             "server's page under AI Agents > MCP servers."

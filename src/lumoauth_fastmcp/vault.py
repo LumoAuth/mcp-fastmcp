@@ -35,7 +35,7 @@ from lumoauth.errors import (
 )
 from lumoauth.verify import AccessTokenClaims
 
-from lumoauth_fastmcp._asgi import current_traceparent
+from lumoauth_fastmcp._asgi import current_traceparent, outbound_traceparent
 from lumoauth_fastmcp.caller import current_caller
 from lumoauth_fastmcp.policy import ClientCredentialsToken
 
@@ -111,8 +111,8 @@ class LumoVaultClient:
     - ``agent_token``: a fixed agent credential, such as an ``agk_`` key
       (``LUMOAUTH_AGENT_TOKEN``);
     - ``client_id`` + ``client_secret``: the agent's client credentials
-      (``AGENT_CLIENT_ID`` / ``AGENT_CLIENT_SECRET``). The token is asked
-      for without ``scope`` and renewed before it expires.
+      (``LUMOAUTH_AGENT_CLIENT_ID`` / ``LUMOAUTH_AGENT_CLIENT_SECRET``). The
+      token is asked for without ``scope`` and renewed before it expires.
 
     The MCP server's own client (``LUMOAUTH_MCP_CLIENT_ID``) is for the
     per-tool policy and cannot fetch vault tokens.
@@ -155,8 +155,9 @@ class LumoVaultClient:
             self._token_provider = self._tokens_helper
         else:
             raise LumoAuthConfigError(
-                "Token Vault gives tokens to agents only: set AGENT_CLIENT_ID and AGENT_CLIENT_SECRET "
-                "(the agent that this server acts as), or LUMOAUTH_AGENT_TOKEN, or pass token_provider=. "
+                "Token Vault gives tokens to agents only: set LUMOAUTH_AGENT_CLIENT_ID and "
+                "LUMOAUTH_AGENT_CLIENT_SECRET (the agent that this server acts as), or "
+                "LUMOAUTH_AGENT_TOKEN, or pass token_provider=. "
                 "The MCP client credentials (LUMOAUTH_MCP_CLIENT_ID) are for the per-tool policy only."
             )
 
@@ -191,6 +192,9 @@ class LumoVaultClient:
 
         tp = (
             traceparent
+            # A child span of the request's trace, the same one for every
+            # call that this request causes.
+            or outbound_traceparent()
             or (active_caller.traceparent if active_caller is not None else None)
             or current_traceparent()
         )
@@ -228,7 +232,7 @@ class LumoVaultClient:
 
     def list_connections(self, *, traceparent: Optional[str] = None) -> List[Dict[str, Any]]:
         """List active Token Vault connections available to this agent/server."""
-        tp = traceparent or current_traceparent()
+        tp = traceparent or outbound_traceparent() or current_traceparent()
         url = f"{self.issuer}/agents/me/connections"
         body = self._send("GET", url, None, traceparent=tp)
         if isinstance(body, dict) and isinstance(body.get("connections"), list):

@@ -29,14 +29,34 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+import logging
+from functools import partial
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
+import anyio
 from fastmcp.exceptions import AuthorizationError, InsufficientScopeError
 from fastmcp.utilities.authorization import AuthCheck, AuthContext
 from lumoauth.capabilities import any_capability_covers
 
-from lumoauth_fastmcp._asgi import current_request_auth
+from lumoauth_fastmcp._asgi import current_request_state
+from lumoauth_fastmcp._redeem import (
+    MESSAGES,
+    NEW_APPROVAL_HELPS,
+    NOT_CONFIRMED,
+    AmountOf,
+    CallState,
+    RedeemAnswer,
+    ToolRefusedError,
+    approval_details,
+    current_call,
+    digest_of,
+    limit_text,
+    read_amount,
+    token_key,
+)
 from lumoauth_fastmcp.caller import current_caller, lumo_claims
+
+logger = logging.getLogger("lumoauth.fastmcp")
 
 __all__ = [
     "InsufficientAuthorizationDetailsError",
@@ -44,6 +64,7 @@ __all__ = [
     "build_authorization_detail",
     "capability_covered",
     "ensure_jit",
+    "ensure_jit_async",
     "missing_authorization_details",
     "missing_scopes",
     "require_agent",
@@ -102,6 +123,7 @@ def require_scopes(*scopes: str) -> AuthCheck:
             return False
         missing = missing_scopes(required, ctx.token.scopes)
         if missing:
+            _note_refusal("missing_scope")
             raise InsufficientScopeError(missing)
         return True
 
@@ -192,6 +214,10 @@ class InsufficientAuthorizationDetailsError(AuthorizationError):
             )
         if len(self.required_details) > 1:
             message = f"{message} The hint is the first of {len(self.required_details)} missing approvals."
+        #: Why the call was refused, as a short code. ``approval_required``
+        #: when the approval is missing; another code when LumoAuth did not
+        #: redeem an approval that was presented (``approval_used``, …).
+        self.reason: str = "approval_required"
         #: Why the request's ``X-LumoAuth-Jit-Token`` was not accepted, if it was refused.
         self.jit_token_error = jit_token_error
         if jit_token_error:
@@ -317,39 +343,124 @@ def missing_authorization_details(
     return [dict(req) for req in required if not authorization_detail_covered(req, granted_list)]
 
 
+def _note_refusal(reason: str) -> None:
+    """Keep why the tool call that is being served was refused (for the outcome report)."""
+    call = current_call.get()
+    if call is not None and call.refusal is None:
+        call.refusal = reason
+
+
+def _missing_approval(
+    missing: Sequence[Mapping[str, Any]], claims: Optional[Any]
+) -> InsufficientAuthorizationDetailsError:
+    err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(claims))
+    state = current_request_state()
+    if state is not None:
+        state.jit_failure = err
+    _note_refusal("approval_required")
+    return err
+
+
 def require_jit(
     type_or_details: Union[str, Mapping[str, Any], Iterable[Mapping[str, Any]]],
     *,
     actions: Optional[Iterable[str]] = None,
     locations: Optional[Iterable[str]] = None,
     identifier: Optional[str] = None,
+    amount_of: Optional[AmountOf] = None,
 ) -> AuthCheck:
     """Require a task-bound JIT grant (RFC 9396 ``authorization_details``).
 
-    When the caller's token (or ``X-LumoAuth-Jit-Token`` header) lacks a
-    matching ``authorization_details`` entry, raises
-    :class:`InsufficientAuthorizationDetailsError` with ``authorization_details_hint``.
+    The approval is a JIT token in the ``X-LumoAuth-Jit-Token`` header. When
+    that token is absent or lacks a matching ``authorization_details`` entry,
+    raises :class:`InsufficientAuthorizationDetailsError` with
+    ``authorization_details_hint``. ``authorization_details`` of the access
+    token itself are a standing consent from the sign-in and do not count.
+
+    Before the tool runs, the package asks LumoAuth to redeem the approval
+    for this exact call. The tool runs only when LumoAuth confirms.
+
+    Args:
+        amount_of: For an approval with an amount: a function from the
+            arguments of the call to ``{"amount": "50.00", "currency": "USD"}``.
+            LumoAuth refuses a call whose amount is above the approved one.
     """
     required = _normalize_required_details(
         type_or_details, actions=actions, locations=locations, identifier=identifier
     )
+    if amount_of is not None and not callable(amount_of):
+        raise ValueError("require_jit(amount_of=...) takes a function of the call's arguments")
 
     def check(ctx: AuthContext) -> bool:
         claims = lumo_claims(ctx.token)
         if claims is None:
             return False
-        missing = missing_authorization_details(required, claims.authorization_details)
+        missing = missing_authorization_details(required, approval_details(claims))
         if missing:
-            err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(claims))
-            state = current_request_auth.get()
-            if state is not None:
-                state.jit_failure = err
-            raise err
+            raise _missing_approval(missing, claims)
+        call = current_call.get()
+        if call is not None:
+            if not call.deferred:
+                # The check passes for a tool call, so the approval must be
+                # redeemed for it. For a check of the tool itself the
+                # middleware has done that, and nothing is asked here. A
+                # check elsewhere (FastMCP's AuthMiddleware) is redeemed now.
+                _redeem_in_tool(claims, required, [amount_of] if amount_of is not None else [])
+            return True
+        state = current_request_state()
+        if state is not None and state.may_call_a_tool():
+            # A tool call that this package's middleware did not see: nobody
+            # redeems the approval, so the tool must not run on it.
+            logger.error(
+                "require_jit() cannot redeem the approval: this package's middleware did not "
+                "see the call. Put auth.approval_redeemer() or auth.tool_policy() first in "
+                "middleware=[...] of FastMCP(...)."
+            )
+            raise redeem_refusal(RedeemAnswer(False, NOT_CONFIRMED), required)
         return True
 
     check.__name__ = f"require_jit({', '.join(d['type'] for d in required)})"
+    # The middleware of this package reads these two: it redeems the approval
+    # for the call. The check itself also runs for a tool list, where there
+    # is no call to redeem.
     setattr(check, "_lumo_jit_required", required)
+    setattr(check, "_lumo_amount_of", amount_of)
     return check
+
+
+def _ensure_details(
+    type_or_details: Union[str, Mapping[str, Any], Iterable[Mapping[str, Any]]],
+    actions: Optional[Iterable[str]],
+    locations: Optional[Iterable[str]],
+    identifier: Optional[str],
+    caller: Optional[Any],
+    amount_of: Any,
+) -> Tuple[Any, List[Dict[str, Any]], List[AmountOf]]:
+    """The local half of ``ensure_jit``: the caller holds the approval. Returns what to redeem."""
+    required = _normalize_required_details(
+        type_or_details, actions=actions, locations=locations, identifier=identifier
+    )
+    claims = caller if caller is not None else current_caller()
+    if claims is None:
+        _note_refusal("approval_required")
+        raise InsufficientAuthorizationDetailsError(required)
+    # Only the approval of the header JIT token counts (see approval_details).
+    missing = missing_authorization_details(required, approval_details(claims))
+    if missing:
+        raise _missing_approval(missing, claims)
+    sources: List[AmountOf] = []
+    if amount_of is not None:
+        if callable(amount_of):
+            sources.append(amount_of)
+        elif isinstance(amount_of, Mapping):
+            stated = dict(amount_of)
+            sources.append(lambda _arguments: stated)
+        else:
+            raise ValueError(
+                "ensure_jit(amount_of=...) takes {'amount': ..., 'currency': ...} or a function "
+                "of the call's arguments"
+            )
+    return claims, required, sources
 
 
 def ensure_jit(
@@ -359,22 +470,195 @@ def ensure_jit(
     locations: Optional[Iterable[str]] = None,
     identifier: Optional[str] = None,
     caller: Optional[Any] = None,
+    amount_of: Optional[Union[AmountOf, Mapping[str, Any]]] = None,
 ) -> None:
     """Verify inside a tool body that the current caller holds a JIT grant.
 
     Useful when ``identifier`` or ``locations`` depend on runtime tool arguments
     (for example ``ensure_jit("payment", actions=["refund"], identifier=invoice_id)``).
+
+    The approval is the JIT token of the ``X-LumoAuth-Jit-Token`` header;
+    ``authorization_details`` of the access token itself do not count.
+
+    The function then asks LumoAuth to redeem the approval for this exact
+    call, unless an earlier step of the same call redeemed it. It returns
+    only when LumoAuth confirmed. The question to LumoAuth blocks for up to
+    5 seconds: in an ``async def`` tool, use :func:`ensure_jit_async`.
+
+    Args:
+        amount_of: For an approval with an amount: the amount of this call as
+            ``{"amount": "50.00", "currency": "USD"}``, or a function from the
+            call's arguments to that.
     """
-    required = _normalize_required_details(
-        type_or_details, actions=actions, locations=locations, identifier=identifier
-    )
-    claims = caller if caller is not None else current_caller()
-    if claims is None:
-        raise InsufficientAuthorizationDetailsError(required)
-    missing = missing_authorization_details(required, claims.authorization_details)
-    if missing:
-        err = InsufficientAuthorizationDetailsError(missing, jit_token_error=jit_token_error(claims))
-        state = current_request_auth.get()
+    _redeem_in_tool(*_ensure_details(type_or_details, actions, locations, identifier, caller, amount_of))
+
+
+async def ensure_jit_async(
+    type_or_details: Union[str, Mapping[str, Any], Iterable[Mapping[str, Any]]],
+    *,
+    actions: Optional[Iterable[str]] = None,
+    locations: Optional[Iterable[str]] = None,
+    identifier: Optional[str] = None,
+    caller: Optional[Any] = None,
+    amount_of: Optional[Union[AmountOf, Mapping[str, Any]]] = None,
+) -> None:
+    """:func:`ensure_jit` for an ``async def`` tool: the question to LumoAuth does not block the server."""
+    plan = _redeem_plan(*_ensure_details(type_or_details, actions, locations, identifier, caller, amount_of))
+    if plan is not None:
+        await anyio.to_thread.run_sync(plan)
+
+
+# ── Redeeming an approval for the call ───────────────────────────────
+
+
+def redeem_refusal(
+    answer: RedeemAnswer,
+    required: Sequence[Mapping[str, Any]],
+    *,
+    message: Optional[str] = None,
+) -> AuthorizationError:
+    """The error for a call whose approval LumoAuth did not redeem."""
+    reason = answer.reason or NOT_CONFIRMED
+    if reason == "limit_exceeded":
+        return ToolRefusedError(
+            limit_text(answer.message, answer.retry_after),
+            reason=reason,
+            retry_after=answer.retry_after,
+            limit_id=answer.limit_id,
+        )
+    text = message or MESSAGES.get(reason) or MESSAGES[NOT_CONFIRMED]
+    if reason in NEW_APPROVAL_HELPS and required:
+        # A new approval helps: say which one, in the form of a missing approval.
+        hint = json.dumps(dict(required[0]), separators=(",", ":"))
+        err = InsufficientAuthorizationDetailsError(
+            required, message=f"{text} (authorization_details_hint={hint})"
+        )
+        err.reason = reason
+        state = current_request_state()
         if state is not None:
             state.jit_failure = err
+        return err
+    return ToolRefusedError(text, reason=reason)
+
+
+def redeem_approvals(
+    provider: Any,
+    caller: Any,
+    call: CallState,
+    rules: Sequence[Sequence[Mapping[str, Any]]],
+    sources: Sequence[AmountOf],
+    *,
+    jit_token: Optional[str],
+    traceparent: Optional[str],
+) -> None:
+    """Ask LumoAuth to redeem the approval behind *rules* for *call*. Blocks.
+
+    The approval is the JIT token of the request's ``X-LumoAuth-Jit-Token``
+    header, and that token is the bearer. The caller's access token is never
+    sent. Returns when LumoAuth redeemed the token (once for a call). Raises
+    when LumoAuth did not, and when anything stands in the way of the
+    question: the tool must not run.
+    """
+    if not rules:
+        return
+    required_all: List[Mapping[str, Any]] = [entry for required in rules for entry in required]
+
+    def refuse(answer: RedeemAnswer, *, message: Optional[str] = None, log: Optional[str] = None) -> None:
+        if log:
+            logger.warning("Tool %r is refused: %s", call.name, log)
+        reason = answer.reason or NOT_CONFIRMED
+        call.refusal = reason
+        record = getattr(provider, "_record", None)
+        if record is not None:
+            record("limit_exceeded" if reason == "limit_exceeded" else "approval_not_redeemed", call.name)
+        raise redeem_refusal(answer, required_all, message=message)
+
+    # Every rule must rest on the header JIT token. The callers checked this
+    # already; here it is checked again, next to the request that spends it.
+    granted = approval_details(caller)
+    missing = [entry for required in rules for entry in missing_authorization_details(required, granted)]
+    if missing:
+        call.refusal = "approval_required"
+        raise _missing_approval(missing, caller)
+    if not isinstance(jit_token, str) or not jit_token:
+        refuse(RedeemAnswer(False, NOT_CONFIRMED), log="the JIT token of the approval is not at hand")
+        return
+    if token_key(jit_token) in call.redeemed:
+        return
+
+    redeemer = getattr(provider, "_redeemer", None)
+    if redeemer is None:
+        refuse(RedeemAnswer(False, NOT_CONFIRMED), log="no LumoAuthProvider serves this request")
+        return
+    digest = digest_of(call)
+    if digest is None:
+        refuse(RedeemAnswer(False, NOT_CONFIRMED))
+        return
+
+    amount: Optional[Tuple[str, str]] = None
+    for source in sources:
+        try:
+            stated = read_amount(source, call.arguments)
+        except ValueError as exc:
+            refuse(
+                RedeemAnswer(False, "approval_amount_required"),
+                message=(
+                    "This MCP server could not state the amount of the call, so the approval was "
+                    "not redeemed and the tool was not run. For the developer: amount_of= must "
+                    "return {'amount': '50.00', 'currency': 'USD'}."
+                ),
+                log=f"amount_of= gave no usable amount ({exc})",
+            )
+            return
+        if stated is None:
+            continue
+        if amount is not None and stated != amount:
+            refuse(
+                RedeemAnswer(False, NOT_CONFIRMED),
+                log="two amount_of= functions state different amounts for this call",
+            )
+            return
+        amount = stated
+
+    answer = redeemer.redeem(jit_token, digest, amount=amount, traceparent=traceparent)
+    if not answer.redeemed:
+        refuse(answer)
+        return
+    call.redeemed.add(token_key(jit_token))
+
+
+def _redeem_plan(
+    claims: Any, required: List[Dict[str, Any]], sources: List[AmountOf]
+) -> Optional[Callable[[], None]]:
+    """What ``ensure_jit`` still has to ask LumoAuth, as a function to run. ``None``: nothing."""
+    state = current_request_state()
+    call = current_call.get()
+    if call is None:
+        if state is None:
+            # No MCP request over HTTP (a unit test, a script): nothing to redeem.
+            return None
+        # A tool call that this package's middleware did not see: the call
+        # and its arguments are unknown, so the approval cannot be redeemed.
+        logger.error(
+            "ensure_jit() cannot redeem the approval: this package's middleware did not see "
+            "the call. Put auth.approval_redeemer() or auth.tool_policy() first in "
+            "middleware=[...] of FastMCP(...)."
+        )
+        err = redeem_refusal(RedeemAnswer(False, NOT_CONFIRMED), required)
         raise err
+    return partial(
+        redeem_approvals,
+        state.provider if state is not None else None,
+        claims,
+        call,
+        [required],
+        [*sources, *call.amount_sources],
+        jit_token=state.jit_token if state is not None else None,
+        traceparent=state.outbound_traceparent if state is not None else None,
+    )
+
+
+def _redeem_in_tool(claims: Any, required: List[Dict[str, Any]], sources: List[AmountOf]) -> None:
+    plan = _redeem_plan(claims, required, sources)
+    if plan is not None:
+        plan()

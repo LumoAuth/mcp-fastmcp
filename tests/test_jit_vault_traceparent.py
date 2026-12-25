@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 
 from conftest import (
     ISSUER,
+    FakeLumoAuth,
     ORIGIN,
     RESOURCE,
     SERVER_ID,
@@ -38,6 +39,7 @@ from lumoauth_fastmcp import (
     require_jit,
     resolve_vault_user_id,
 )
+from lumoauth_fastmcp.call_digest import call_digest
 from lumoauth_fastmcp.caller import claims_from_payload
 
 
@@ -120,7 +122,12 @@ def test_traceparent_is_exposed_to_tools_and_forwarded_to_policy():
             "ctx_tp": tp,
             "ctx_tid": tid,
         }
-        assert seen_traces == [tp]
+        # The call to LumoAuth is a child span of the client's trace: the same
+        # trace id, a span id of this server, the same flags.
+        assert len(seen_traces) == 1
+        version, trace_id, span_id, flags = seen_traces[0].split("-")
+        assert (version, trace_id, flags) == ("00", tid, "01")
+        assert span_id != "00f067aa0ba902b7" and len(span_id) == 16
 
 
 # ── JIT / RAR (Insufficient-Authorization-Details) ──────────────────
@@ -170,7 +177,8 @@ def test_jit_claims_extraction_from_permissions_and_top_level():
 
 
 def test_require_jit_and_ensure_jit_with_jit_token_header():
-    provider = make_provider()
+    lumo = FakeLumoAuth()
+    provider = make_provider(runtime_transport=lumo)
     mcp = FastMCP("jit-test", auth=provider)
 
     @mcp.tool(auth=require_jit("payment_initiation", actions=["refund"]))
@@ -217,8 +225,14 @@ def test_require_jit_and_ensure_jit_with_jit_token_header():
         )
         assert [t["name"] for t in list_resp2.json()["result"]["tools"]] == ["refund"]
 
+        assert lumo.redeems == []  # a tool list redeems nothing
         ok_resp = call_tool(client, "refund", {"invoice_id": "inv_42"}, headers)
         assert ok_resp.json()["result"]["content"][0]["text"] == "refunded inv_42"
+        # The approval was redeemed once for the call, with the token that carries
+        # it, although require_jit and ensure_jit both asked for it.
+        assert len(lumo.redeems) == 1
+        assert lumo.redeems[0]["token"] == jit_token
+        assert lumo.redeems[0]["body"] == {"call_sha256": call_digest("refund", {"invoice_id": "inv_42"})}
 
         # 3. Calling refund for a different invoice_id fails ensure_jit with authorization_details_hint
         bad_id_resp = call_tool(client, "refund", {"invoice_id": "inv_99"}, headers)
@@ -257,7 +271,8 @@ def test_require_jit_and_ensure_jit_with_jit_token_header():
 
 
 def test_policy_jit_surfaces_insufficient_authorization_details():
-    provider = make_provider()
+    lumo = FakeLumoAuth()
+    provider = make_provider(runtime_transport=lumo)
     fake = SimpleNamespace(authorize_tool=lambda *a, **kw: SimpleNamespace(allowed=True))
     policy = LumoToolPolicy(
         provider=provider,
@@ -284,17 +299,27 @@ def test_policy_jit_surfaces_insufficient_authorization_details():
         assert "insufficient_authorization_details" in raw
         assert "payment_initiation" in raw
 
-        # Allowed when token carries authorization_details
-        jit_tok = make_token(
-            {"authorization_details": [{"type": "payment_initiation", "actions": ["refund"]}]}
-        )
+        # authorization_details of the access token itself are a standing
+        # consent from the sign-in, not an approval: the same refusal.
+        details = [{"type": "payment_initiation", "actions": ["refund"]}]
+        agent = {"sub": "agent_agt_42", "is_agent": True}
+        standing = make_token({**agent, "authorization_details": details})
+        refused = call_tool(client, "refund", {"invoice_id": "inv_1"}, {"Authorization": f"Bearer {standing}"})
+        assert refused.json()["result"]["isError"] is True
+        assert "insufficient_authorization_details" in json.dumps(refused.json())
+        assert lumo.redeems == []
+
+        # Allowed with the approval in the X-LumoAuth-Jit-Token header
+        jit_tok = make_jit_token(permissions={"authorization_details": details})
         allowed = call_tool(
             client,
             "refund",
             {"invoice_id": "inv_1"},
-            {"Authorization": f"Bearer {jit_tok}"},
+            {"Authorization": f"Bearer {make_token(agent)}", "X-LumoAuth-Jit-Token": jit_tok},
         )
         assert allowed.json()["result"]["content"][0]["text"] == "refunded inv_1"
+        # The JIT token is the bearer of the redeem.
+        assert [item["token"] for item in lumo.redeems] == [jit_tok]
 
 
 # ── Token Vault Helper ───────────────────────────────────────────────
@@ -371,7 +396,9 @@ def test_provider_vault_token_inside_tool_and_caching():
         assert calls[0][0] == "POST"
         assert calls[0][1] == f"{ISSUER}/agents/me/connections/conn_github/token"
         assert calls[0][2]["Authorization"] == "Bearer agk_test_token"
-        assert calls[0][2]["traceparent"] == tp
+        # A child span of the client's trace.
+        sent = calls[0][2]["traceparent"]
+        assert sent != tp and sent[:36] == tp[:36] and sent[-3:] == "-01"
         assert calls[0][3] == {"user_id": "user-123"}
 
         # 2. Autonomous agent call sends empty payload (no user_id) and does not collide with user cache
@@ -406,7 +433,7 @@ def test_vault_refuses_the_mcp_servers_own_client_with_a_clear_error(no_lumoauth
         provider.vault()
     message = str(info.value)
     assert "agents only" in message
-    assert "AGENT_CLIENT_ID" in message
+    assert "LUMOAUTH_AGENT_CLIENT_ID and LUMOAUTH_AGENT_CLIENT_SECRET" in message
     assert "per-tool policy only" in message
 
 
@@ -420,8 +447,8 @@ def test_vault_uses_the_agents_client_credentials_without_scope(no_lumoauth_env,
     from lumoauth.resources.auth import AuthResource
 
     monkeypatch.setattr(AuthResource, "client_credentials", client_credentials)
-    monkeypatch.setenv("AGENT_CLIENT_ID", "agt_vault")
-    monkeypatch.setenv("AGENT_CLIENT_SECRET", "agent-secret")
+    monkeypatch.setenv("LUMOAUTH_AGENT_CLIENT_ID", "agt_vault")
+    monkeypatch.setenv("LUMOAUTH_AGENT_CLIENT_SECRET", "agent-secret")
     # The MCP client is set too: it must not be used for the vault.
     provider = make_provider(client_id="srv", client_secret="shh")
     calls: List[Dict[str, str]] = []

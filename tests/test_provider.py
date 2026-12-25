@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 import pytest
@@ -81,6 +82,92 @@ def test_environment_configuration(monkeypatch, no_lumoauth_env):
     provider = LumoAuthProvider(fetch=fake_fetch)
     assert provider.issuer == ISSUER
     assert provider.resource == RESOURCE
+
+
+NEW_ID, OLD_ID = "LUMOAUTH_AGENT_CLIENT_ID", "AGENT_CLIENT_ID"
+NEW_SECRET, OLD_SECRET = "LUMOAUTH_AGENT_CLIENT_SECRET", "AGENT_CLIENT_SECRET"
+
+
+@pytest.fixture
+def name_warnings(monkeypatch, no_lumoauth_env, caplog):
+    """The warnings about two names of one value, with the once-per-process memory emptied."""
+    from lumoauth_fastmcp import provider as provider_module
+
+    monkeypatch.setattr(provider_module, "_env_conflicts_logged", set())
+    caplog.set_level(logging.WARNING, logger="lumoauth.fastmcp")
+    return lambda: [r.getMessage() for r in caplog.records if "are both set" in r.getMessage()]
+
+
+def test_the_agent_credentials_are_read_from_the_standard_names(monkeypatch, name_warnings):
+    monkeypatch.setenv(NEW_ID, "agt_new")
+    monkeypatch.setenv(NEW_SECRET, "secret-new")
+    provider = make_provider()
+    assert (provider.agent_client_id, provider.agent_client_secret) == ("agt_new", "secret-new")
+    assert name_warnings() == []
+
+
+def test_the_earlier_names_of_the_agent_credentials_are_read_second(monkeypatch, name_warnings):
+    monkeypatch.setenv(OLD_ID, "agt_old")
+    monkeypatch.setenv(OLD_SECRET, "secret-old")
+    provider = make_provider()
+    assert (provider.agent_client_id, provider.agent_client_secret) == ("agt_old", "secret-old")
+    # An empty standard name counts as unset.
+    monkeypatch.setenv(NEW_ID, "")
+    monkeypatch.setenv(NEW_SECRET, "")
+    provider = make_provider()
+    assert (provider.agent_client_id, provider.agent_client_secret) == ("agt_old", "secret-old")
+    assert name_warnings() == []
+
+
+def test_both_names_with_the_same_value_log_nothing(monkeypatch, name_warnings):
+    for name in (NEW_ID, OLD_ID):
+        monkeypatch.setenv(name, "agt_same")
+    for name in (NEW_SECRET, OLD_SECRET):
+        monkeypatch.setenv(name, "secret-same")
+    provider = make_provider()
+    assert (provider.agent_client_id, provider.agent_client_secret) == ("agt_same", "secret-same")
+    assert name_warnings() == []
+
+
+def test_both_names_with_other_values_the_standard_name_wins_with_one_warning(
+    monkeypatch, name_warnings, caplog
+):
+    monkeypatch.setenv(NEW_ID, "agt_new")
+    monkeypatch.setenv(OLD_ID, "agt_old")
+    monkeypatch.setenv(NEW_SECRET, "secret-new")
+    monkeypatch.setenv(OLD_SECRET, "secret-old")
+    provider = make_provider()
+    assert (provider.agent_client_id, provider.agent_client_secret) == ("agt_new", "secret-new")
+    # A second provider in the same process does not repeat the warnings.
+    make_provider()
+    assert name_warnings() == [
+        f"{NEW_ID} and {OLD_ID} are both set, with different values. {NEW_ID} is used: remove {OLD_ID}.",
+        f"{NEW_SECRET} and {OLD_SECRET} are both set, with different values. "
+        f"{NEW_SECRET} is used: remove {OLD_SECRET}.",
+    ]
+    # One warning for each value, and no value in any log line.
+    for value in ("agt_new", "agt_old", "secret-new", "secret-old"):
+        assert value not in caplog.text
+
+
+def test_only_the_secret_differs_one_warning(monkeypatch, name_warnings, caplog):
+    for name in (NEW_ID, OLD_ID):
+        monkeypatch.setenv(name, "agt_same")
+    monkeypatch.setenv(NEW_SECRET, "secret-new")
+    monkeypatch.setenv(OLD_SECRET, "secret-old")
+    provider = make_provider()
+    assert provider.agent_client_secret == "secret-new"
+    warnings = name_warnings()
+    assert len(warnings) == 1 and NEW_SECRET in warnings[0] and OLD_SECRET in warnings[0]
+    assert "secret-new" not in caplog.text and "secret-old" not in caplog.text
+
+
+def test_an_argument_wins_over_both_names_without_a_warning(monkeypatch, name_warnings):
+    monkeypatch.setenv(NEW_ID, "agt_new")
+    monkeypatch.setenv(OLD_ID, "agt_old")
+    provider = make_provider(agent_client_id="agt_argument")
+    assert provider.agent_client_id == "agt_argument"
+    assert name_warnings() == []
 
 
 def test_configuration_errors_are_actionable(no_lumoauth_env):

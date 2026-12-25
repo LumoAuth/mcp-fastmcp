@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lumoauth-fastmcp"
-version = "2.0.0"
+version = "2.1.0"
 description = "LumoAuth authentication and authorization for FastMCP servers"
 readme = "README.md"
 license = "Apache-2.0"
@@ -48,8 +48,10 @@ Repository = "https://github.com/LumoAuth/mcp-fastmcp"
 [tool.hatch.build.targets.wheel]
 packages = ["src/lumoauth_fastmcp"]
 
-# Local development: resolve lumoauth from the sibling sdk-python checkout
-# (lumoauth.verify is not on PyPI yet). Only consulted by `uv`.
+# Local development with `uv`: resolve lumoauth from the sibling sdk-python
+# checkout, to test against SDK changes that are not released yet. Only `uv`
+# reads this table, and `uv sync` fails without that checkout. pip ignores it
+# and installs lumoauth from PyPI (see Development in the README).
 [tool.uv.sources]
 lumoauth = { path = "../sdk-python", editable = true }
 
