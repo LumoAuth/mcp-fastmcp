@@ -21,7 +21,7 @@ from conftest import (
     tool_names,
     tool_result,
 )
-from lumoauth_fastmcp import LumoAuthProvider, require_scopes, tool_definition_hash
+from lumoauth_fastmcp import LumoAuthProvider, __version__, require_scopes, tool_definition_hash
 from lumoauth_fastmcp.policy import LumoToolPolicy
 
 NOT_APPROVED = (
@@ -95,7 +95,7 @@ def test_the_first_report_becomes_the_baseline(running):
     assert len(lumo.reports) == 1
     report = lumo.reports[0]
     assert report["complete"] is True
-    assert report["client"] == {"name": "lumoauth-fastmcp", "version": "2.1.0"}
+    assert report["client"] == {"name": "lumoauth-fastmcp", "version": __version__}
     assert [item["definition"]["name"] for item in report["tools"]] == ["lookup", "refund"]
     for item in report["tools"]:
         assert item["hash"] == tool_definition_hash(item["definition"])

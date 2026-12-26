@@ -25,7 +25,7 @@ from conftest import (
     make_provider,
     new_server_key,
 )
-from lumoauth_fastmcp import LumoAuthProvider, LumoToolPolicy
+from lumoauth_fastmcp import LumoAuthProvider, LumoToolPolicy, __version__
 from lumoauth_fastmcp._runtime import (
     RuntimeClient,
     RuntimeConfig,
@@ -245,7 +245,7 @@ def test_every_call_carries_the_assertion_and_a_three_second_timeout():
     assert body == {"token": "the-token"}
     assert headers["Authorization"].startswith("Bearer eyJ")
     assert SERVER_KEY not in json.dumps(headers) and SERVER_KEY[5:] not in json.dumps(headers)
-    assert headers["User-Agent"] == "lumoauth-fastmcp/2.1.0"
+    assert headers["User-Agent"] == f"lumoauth-fastmcp/{__version__}"
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503])

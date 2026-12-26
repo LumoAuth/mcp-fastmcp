@@ -30,6 +30,7 @@ from lumoauth_fastmcp import (
     LumoAuthProvider,
     LumoToolPolicy,
     ToolRefusedError,
+    __version__,
     call_digest,
     ensure_jit,
     ensure_jit_async,
@@ -106,7 +107,7 @@ def test_the_approval_is_redeemed_with_its_token_and_the_digest_of_the_call(runn
     assert redeem["token"] == jit  # the token that carries the approval is the bearer
     # The body holds the digest of the call and nothing else: no grant id.
     assert redeem["body"] == {"call_sha256": call_digest("refund", {"invoice_id": "inv_7"})}
-    assert redeem["headers"]["User-Agent"] == "lumoauth-fastmcp/2.1.0"
+    assert redeem["headers"]["User-Agent"] == f"lumoauth-fastmcp/{__version__}"
     assert redeem["headers"]["traceparent"].startswith("00-")
 
 
