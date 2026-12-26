@@ -50,7 +50,7 @@ from lumoauth_fastmcp.tool_hash import (
 )
 from lumoauth_fastmcp.vault import LumoVaultClient, VaultToken, resolve_vault_user_id
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "DEFAULT_LUMOAUTH_URL",
