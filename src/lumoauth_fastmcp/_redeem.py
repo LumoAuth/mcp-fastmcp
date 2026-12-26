@@ -34,6 +34,7 @@ from lumoauth_fastmcp._runtime import (
     _retry_after,
     _whole_seconds,
     plain_text,
+    visible_name,
 )
 from lumoauth_fastmcp.call_digest import CallDigestError, call_digest
 
@@ -48,6 +49,7 @@ __all__ = [
     "current_call",
     "format_amount",
     "limit_text",
+    "listing_tools",
     "read_amount",
 ]
 
@@ -131,7 +133,9 @@ class CallState:
 
     name: str
     arguments: Mapping[str, Any]
-    #: SHA-256 of every token that LumoAuth redeemed for this call.
+    #: SHA-256 of every token that LumoAuth redeemed for this call. A mounted
+    #: server that the same call is passed on to shares the set. A call that a
+    #: tool makes itself has its own: an approval of one call never covers another.
     redeemed: Set[bytes] = field(default_factory=set)
     #: ``Lumo-Action-Id`` of the answer that allowed the call.
     action_id: Optional[str] = None
@@ -142,10 +146,59 @@ class CallState:
     #: ``True`` while the middleware resolves the tool: it redeems right after,
     #: off the event loop, so a ``require_jit`` check leaves the redeem to it.
     deferred: bool = False
+    #: The tool name that the client sent, which is the one in the digest of
+    #: the call. A mounted server knows the tool by another name.
+    client_name: str = ""
+    #: The tool name in the message that this server received.
+    message_name: str = field(init=False, default="")
+    #: The resolved tool, and behind a mounted server the tools that run it.
+    tools: List[Any] = field(default_factory=list)
+    #: The servers that serve the tools in :attr:`tools`.
+    servers: List[Any] = field(default_factory=list)
+    #: ``(server, tool name)`` of each mounted server that still has to
+    #: receive this call.
+    passed_on: List[Tuple[Any, str]] = field(default_factory=list)
+    #: ``(provider, step)`` of the decisions that LumoAuth already made about
+    #: this call. A mounted server under the same provider does not repeat them:
+    #: LumoAuth knows the tool by the name that the client sent.
+    decided: Set[Tuple[int, str]] = field(default_factory=set)
+    #: The FastMCP context in which a server handles this call.
+    dispatch: Any = None
+    #: The tool made a call of its own, so its work had begun.
+    made_calls: bool = False
+
+    def __post_init__(self) -> None:
+        self.client_name = self.client_name or self.name
+        self.message_name = self.name
+
+    def nested(self, server: Any, name: str, arguments: Mapping[str, Any]) -> Optional["CallState"]:
+        """The state for this same call at a mounted server, or ``None`` when it is another call.
+
+        Each mounted server receives the call once, with the same arguments.
+        """
+        for index, (mounted, tool_name) in enumerate(self.passed_on):
+            if mounted is server and tool_name == name and dict(self.arguments) == dict(arguments):
+                del self.passed_on[: index + 1]
+                return CallState(
+                    name,
+                    arguments,
+                    redeemed=self.redeemed,
+                    client_name=self.client_name,
+                    decided=self.decided,
+                )
+        return None
+
+    def runs(self, component: Any, server: Any) -> bool:
+        """Whether *component* of *server* is the tool of this call."""
+        return any(known is server for known in self.servers) and any(
+            tool.name == component.name for tool in self.tools
+        )
 
 
 #: The tool call that is being served. Set by the middleware of this package.
 current_call: ContextVar[Optional[CallState]] = ContextVar("lumoauth_fastmcp_call", default=None)
+#: Set while a tool list is read: a check then decides what is shown, and no tool runs.
+listing_tools: ContextVar[bool] = ContextVar("lumoauth_fastmcp_listing", default=False)
 
 
 # ── The amount of a call ─────────────────────────────────────────────
@@ -323,7 +376,7 @@ def token_key(token: str) -> bytes:
 def digest_of(call: CallState) -> Optional[str]:
     """``call_sha256`` of *call*, or ``None`` for a call that has no digest."""
     try:
-        return call_digest(call.name, call.arguments)
+        return call_digest(call.client_name, call.arguments)
     except CallDigestError as exc:
-        logger.warning("The call of tool %r has no digest, so its approval is not redeemed: %s", call.name, exc)
+        logger.warning("The call of tool %r has no digest, so its approval is not redeemed: %s", visible_name(call.name), plain_text(str(exc)))
         return None

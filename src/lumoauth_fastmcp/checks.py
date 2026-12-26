@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 import anyio
 from fastmcp.exceptions import AuthorizationError, InsufficientScopeError
+from fastmcp.server.dependencies import get_access_token
 from fastmcp.utilities.authorization import AuthCheck, AuthContext
 from lumoauth.capabilities import any_capability_covers
 
@@ -51,9 +52,11 @@ from lumoauth_fastmcp._redeem import (
     current_call,
     digest_of,
     limit_text,
+    listing_tools,
     read_amount,
     token_key,
 )
+from lumoauth_fastmcp._runtime import plain_text, visible_name
 from lumoauth_fastmcp.caller import current_caller, lumo_claims
 
 logger = logging.getLogger("lumoauth.fastmcp")
@@ -398,9 +401,20 @@ def require_jit(
         missing = missing_authorization_details(required, approval_details(claims))
         if missing:
             raise _missing_approval(missing, claims)
+        if listing_tools.get():
+            return True  # the tool is shown to a caller who holds the approval
         call = current_call.get()
         if call is not None:
             if not call.deferred:
+                if not _is_tool_of_the_call(call, ctx.component):
+                    # A tool that is about to run inside another tool, past the
+                    # middleware. The approval of the outer call is not for it.
+                    logger.error(
+                        "Tool %r is refused: it needs an approval, and it was not called through "
+                        "the middleware. Call it with ctx.fastmcp.call_tool(name, arguments).",
+                        visible_name(getattr(ctx.component, "name", "")),
+                    )
+                    raise redeem_refusal(RedeemAnswer(False, NOT_CONFIRMED), required)
                 # The check passes for a tool call, so the approval must be
                 # redeemed for it. For a check of the tool itself the
                 # middleware has done that, and nothing is asked here. A
@@ -426,6 +440,16 @@ def require_jit(
     setattr(check, "_lumo_jit_required", required)
     setattr(check, "_lumo_amount_of", amount_of)
     return check
+
+
+def _is_tool_of_the_call(call: CallState, component: Any) -> bool:
+    from fastmcp.server.dependencies import get_context
+
+    try:
+        server = get_context().fastmcp
+    except RuntimeError:
+        return False
+    return call.runs(component, server)
 
 
 def _ensure_details(
@@ -565,7 +589,7 @@ def redeem_approvals(
 
     def refuse(answer: RedeemAnswer, *, message: Optional[str] = None, log: Optional[str] = None) -> None:
         if log:
-            logger.warning("Tool %r is refused: %s", call.name, log)
+            logger.warning("Tool %r is refused: %s", visible_name(call.name), plain_text(log))
         reason = answer.reason or NOT_CONFIRMED
         call.refusal = reason
         record = getattr(provider, "_record", None)
@@ -635,8 +659,16 @@ def _redeem_plan(
     call = current_call.get()
     if call is None:
         if state is None:
-            # No MCP request over HTTP (a unit test, a script): nothing to redeem.
-            return None
+            if get_access_token() is None:
+                # No MCP request over HTTP (a unit test, a script): nothing to redeem.
+                return None
+            # A background task: the request that carried the approval is over.
+            logger.error(
+                "ensure_jit() cannot redeem an approval inside a background task. Guard the tool "
+                "with require_jit() or with tool_policy(jit=...): both redeem the approval before "
+                "the task starts."
+            )
+            raise redeem_refusal(RedeemAnswer(False, NOT_CONFIRMED), required)
         # A tool call that this package's middleware did not see: the call
         # and its arguments are unknown, so the approval cannot be redeemed.
         logger.error(

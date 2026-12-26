@@ -29,6 +29,8 @@ from urllib.parse import quote
 
 from lumoauth.errors import LumoAuthError, LumoAuthNetworkError
 
+from lumoauth_fastmcp._http import SafeSession
+
 __all__ = [
     "Clock",
     "RuntimeClient",
@@ -120,6 +122,21 @@ def plain_text(value: Any, limit: int = 500) -> Optional[str]:
     return text[:limit] or None
 
 
+#: A tool name is cut here in a log line and in an error message.
+MAX_SHOWN_NAME = 128
+
+
+def visible_name(name: Any) -> str:
+    """*name* on one bounded line: each character that does not print as a mark such as ``[U+000A]``.
+
+    The caller of a tool chooses the name, so it must not start a new log
+    line or fill the log.
+    """
+    text = name if isinstance(name, str) else str(name)
+    shown = "".join(ch if ch.isprintable() else f"[U+{ord(ch):04X}]" for ch in text[:MAX_SHOWN_NAME])
+    return shown if len(text) <= MAX_SHOWN_NAME else f"{shown}..."
+
+
 def _whole_seconds(value: Any) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -153,16 +170,17 @@ def _requests_transport(verify_tls: bool) -> Transport:
         import requests
 
         try:
-            response = requests.request(
-                method,
-                url,
-                headers=headers,
-                json=body,
-                timeout=timeout,
-                verify=verify_tls,
-                # The assertion and a caller's token go to LumoAuth only.
-                allow_redirects=False,
-            )
+            with SafeSession() as session:
+                response = session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=body,
+                    timeout=timeout,
+                    verify=verify_tls,
+                    # The assertion and a caller's token go to LumoAuth only.
+                    allow_redirects=False,
+                )
         except requests.RequestException as exc:
             # The text of a transport error names the address, never a credential.
             raise RuntimeUnreachable(f"cannot reach LumoAuth: {str(exc)[:300]}") from exc
@@ -545,5 +563,5 @@ def backoff(streak: int, *, first: float = 5.0, cap: float = 60.0) -> float:
 
 
 def describe_tools(names: List[str], limit: int = 5) -> str:
-    shown = ", ".join(names[:limit])
+    shown = ", ".join(visible_name(name) for name in names[:limit])
     return shown if len(names) <= limit else f"{shown} and {len(names) - limit} more"

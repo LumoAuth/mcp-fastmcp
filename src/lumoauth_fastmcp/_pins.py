@@ -33,6 +33,7 @@ from lumoauth_fastmcp._runtime import (
     RuntimeRefused,
     RuntimeUnreachable,
     backoff,
+    visible_name,
 )
 from lumoauth_fastmcp.tool_hash import (
     ToolDefinitionError,
@@ -84,13 +85,6 @@ def grant_refusal(name: str) -> Optional[str]:
     if any(_is_control(character) for character in name):
         return NAME_HAS_CONTROL_CHARACTER
     return None
-
-
-def visible_name(name: str) -> str:
-    """*name* for a log line: each control character as a mark such as ``[U+000A]``."""
-    return "".join(
-        f"[U+{ord(character):04X}]" if _is_control(character) else character for character in name
-    )
 
 
 def _refusal_text(name: str, reason: str) -> str:
@@ -288,7 +282,7 @@ class ToolPins:
         if enforcing:
             logger.warning(
                 "Tool %r is withheld: it is %s%s. An administrator approves it%s.",
-                entry.name,
+                visible_name(entry.name),
                 reason,
                 detail,
                 where,
@@ -297,7 +291,7 @@ class ToolPins:
             logger.info(
                 "Tool %r is not approved: it is %s%s. It is served because tool pinning only "
                 "records. An administrator approves it%s.",
-                entry.name,
+                visible_name(entry.name),
                 reason,
                 detail,
                 where,
@@ -554,7 +548,7 @@ class ToolPins:
             logger.error(
                 "LumoAuth computed another hash for tool %r (%s here, %s there). The two must "
                 "be equal: please report this as a bug. The tool is judged by LumoAuth's hash.",
-                name,
+                visible_name(name),
                 local,
                 theirs,
             )
@@ -577,6 +571,6 @@ class ToolPins:
         logger.warning(
             "LumoAuth cannot pin tool %r (%s), so it stays unapproved. Limits: 500 tools, "
             "64 KiB per definition, names of 1 to 128 characters without control characters.",
-            name,
-            reason,
+            visible_name(name),
+            visible_name(reason),
         )

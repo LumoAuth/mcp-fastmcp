@@ -296,11 +296,11 @@ def test_the_default_transport_follows_no_redirect_and_honours_verify_tls(monkey
         def json(self):
             raise ValueError
 
-    def fake_request(method, url, **options):
+    def fake_request(self, method, url, **options):
         seen.update(options, url=url)
         return Answer()
 
-    monkeypatch.setattr(requests, "request", fake_request)
+    monkeypatch.setattr(requests.Session, "request", fake_request)
     assertions = ServerAssertions(ServerKey.parse(SERVER_KEY), server_id=SERVER_ID, issuer=ISSUER)
     client = RuntimeClient(RuntimeClient.base_for(ISSUER, SERVER_ID), assertions, verify_tls=False)
     with pytest.raises(RuntimeRefused):

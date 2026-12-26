@@ -55,6 +55,10 @@ class LumoAccessToken(AccessToken):
         access_token._lumo = claims
         return access_token
 
+    def __repr_args__(self) -> Any:
+        # The token is a credential: it stays out of logs and error reports.
+        return [(name, value) for name, value in super().__repr_args__() if name != "token"]
+
     @property
     def lumo(self) -> AccessTokenClaims:
         """The verified LumoAuth claims."""

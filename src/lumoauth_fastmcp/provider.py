@@ -61,7 +61,6 @@ from fastmcp.server.auth import AccessToken, AuthProvider
 from lumoauth.errors import (
     LumoAuthConfigError,
     LumoAuthError,
-    LumoAuthNetworkError,
     LumoAuthNotFoundError,
     LumoAuthTokenError,
 )
@@ -89,6 +88,7 @@ from lumoauth_fastmcp._asgi import (
     current_request_auth,
 )
 from lumoauth_fastmcp._events import Events
+from lumoauth_fastmcp._http import checked_secret, path_segment, read_json_document
 from lumoauth_fastmcp._redeem import JIT_DETAILS_CLAIM, Redeemer
 from lumoauth_fastmcp._jit import JitTokenClaims, org_id_from_issuer, verify_jit_token
 from lumoauth_fastmcp._pins import ToolPins
@@ -110,6 +110,7 @@ from lumoauth_fastmcp._runtime import (
     Transport,
     backoff,
     describe_tools,
+    plain_text,
 )
 from lumoauth_fastmcp._server_key import ServerAssertions, ServerKey
 from lumoauth_fastmcp._stop import (
@@ -363,6 +364,9 @@ class LumoAuthProvider(AuthProvider):
         self.lumoauth_url = (lumoauth_url or env.get("LUMOAUTH_URL") or DEFAULT_LUMOAUTH_URL).rstrip("/")
         self.org_id: Optional[str] = org_id or env.get("LUMOAUTH_ORG_ID") or None
         self.server_id: Optional[str] = server_id or env.get("LUMOAUTH_MCP_SERVER_ID") or None
+        for name, value in (("org_id", self.org_id), ("server_id", self.server_id)):
+            if value is not None:
+                path_segment(value, name)
 
         issuer_value = issuer or env.get("LUMOAUTH_ISSUER") or None
         if issuer_value is None:
@@ -376,6 +380,11 @@ class LumoAuthProvider(AuthProvider):
 
         # The key is parsed before anything is fetched: a value of another
         # shape stops the start-up with a message that says where to get one.
+        if server_key is not None and not server_key.strip():
+            raise LumoAuthConfigError(
+                "server_key= is empty, and without the key this server would run without stop checks, "
+                f"tool pinning and the per-tool policy. Leave the option out, or pass the key. {_KEY_WHERE}"
+            )
         key_text = server_key if server_key is not None else env.get("LUMOAUTH_MCP_SERVER_KEY")
         key = ServerKey.parse(key_text) if key_text and key_text.strip() else None
         if key is not None and not self.server_id:
@@ -442,17 +451,23 @@ class LumoAuthProvider(AuthProvider):
             reg.resource_documentation if reg else None
         )
         self.client_id: Optional[str] = client_id or env.get("LUMOAUTH_MCP_CLIENT_ID") or None
-        self.client_secret: Optional[str] = (
-            client_secret or env.get("LUMOAUTH_MCP_CLIENT_SECRET") or None
+        self.client_secret: Optional[str] = checked_secret(
+            client_secret, "client_secret"
+        ) or checked_secret(
+            env.get("LUMOAUTH_MCP_CLIENT_SECRET"), "LUMOAUTH_MCP_CLIENT_SECRET", given=False
         )
-        self.agent_token: Optional[str] = agent_token or env.get("LUMOAUTH_AGENT_TOKEN") or None
+        self.agent_token: Optional[str] = checked_secret(agent_token, "agent_token") or checked_secret(
+            env.get("LUMOAUTH_AGENT_TOKEN"), "LUMOAUTH_AGENT_TOKEN", given=False
+        )
         # The same variables as the agent SDKs (lumoauth, @lumoauth/agent). The
         # earlier names AGENT_CLIENT_ID and AGENT_CLIENT_SECRET are read second.
         self.agent_client_id: Optional[str] = agent_client_id or _env_value(
             "LUMOAUTH_AGENT_CLIENT_ID", env
         )
-        self.agent_client_secret: Optional[str] = agent_client_secret or _env_value(
-            "LUMOAUTH_AGENT_CLIENT_SECRET", env
+        self.agent_client_secret: Optional[str] = checked_secret(
+            agent_client_secret, "agent_client_secret"
+        ) or checked_secret(
+            _env_value("LUMOAUTH_AGENT_CLIENT_SECRET", env), "LUMOAUTH_AGENT_CLIENT_SECRET", given=False
         )
 
         self._fetch = fetch
@@ -482,6 +497,8 @@ class LumoAuthProvider(AuthProvider):
         self._resource_change_logged = False
         self._server: Optional[Any] = None
         self._policy_attached = False
+        #: The developer made a :meth:`tool_policy` for this provider.
+        self._own_middleware = False
         self._no_server_logged = False
         self._summary_logged = False
         self._runtime_client: Optional[RuntimeClient] = None
@@ -604,7 +621,7 @@ class LumoAuthProvider(AuthProvider):
                     "to clients set to the opaque token format; switch the client to JWT."
                 )
             else:
-                logger.info("LumoAuth token refused (%s): %s", exc.code, exc.message)
+                logger.info("LumoAuth token refused (%s): %s", exc.code, plain_text(exc.message))
             return None
         except LumoAuthError as exc:
             logger.error("LumoAuth token verification failed: %s", exc)
@@ -637,7 +654,7 @@ class LumoAuthProvider(AuthProvider):
                 except LumoAuthError as exc:
                     # The request stays authenticated by its access token; a
                     # JIT check then refuses the tool and names this reason.
-                    reason = exc.message if isinstance(exc, LumoAuthTokenError) else str(exc)
+                    reason = plain_text(exc.message if isinstance(exc, LumoAuthTokenError) else str(exc))
                     claims.claims[JIT_TOKEN_ERROR_CLAIM] = reason
                     logger.info("Ignored invalid X-LumoAuth-Jit-Token: %s", reason)
 
@@ -1002,34 +1019,62 @@ class LumoAuthProvider(AuthProvider):
         the provider adds :meth:`tool_policy` as the first middleware unless
         the server has one already, so that tool pinning and the per-tool
         policy need no line of code.
+
+        Raises:
+            LumoAuthConfigError: The protections cannot be added. The server
+                then does not start (or answers 503), and serves no tool
+                without them.
         """
         server = getattr(getattr(app, "state", None), "fastmcp_server", None)
         if server is None:
-            if self._runtime_client is not None and self._server is None and not self._no_server_logged:
+            if self._runtime_client is None or self._server is not None:
+                return
+            if not self._own_middleware:
+                raise LumoAuthConfigError(
+                    "LumoAuth cannot find the FastMCP server behind this app, so tool pinning and "
+                    "the per-tool policy cannot be added. Put auth.tool_policy() first in "
+                    "middleware=[...] of FastMCP(...), or serve the app of FastMCP.http_app()."
+                )
+            if not self._no_server_logged:
                 self._no_server_logged = True
-                logger.error(
-                    "LumoAuth cannot find the FastMCP server behind this app, so tool pinning "
-                    "and the per-tool policy apply only with middleware=[auth.tool_policy()]."
+                logger.warning(
+                    "LumoAuth cannot find the FastMCP server behind this app. Tool pinning and the "
+                    "per-tool policy apply only when auth.tool_policy() is in middleware=[...] of "
+                    "the FastMCP server."
                 )
             return
         if server is self._server:
             return
-        self._server = server
         from lumoauth_fastmcp.policy import ApprovalRedeemer, LumoToolPolicy
 
-        middleware = getattr(server, "middleware", None)
-        if not isinstance(middleware, list):
-            return
-        has_policy = any(isinstance(item, LumoToolPolicy) for item in middleware)
+        middleware: Any = getattr(server, "middleware", None)
+        present = list(middleware) if isinstance(middleware, (list, tuple)) else []
+        has_policy = any(isinstance(item, LumoToolPolicy) for item in present)
+        # Without a server key, a policy or the redeemer is enough.
+        protected = has_policy or (
+            self._runtime_client is None and any(isinstance(item, ApprovalRedeemer) for item in present)
+        )
+        if not protected and not isinstance(middleware, list):
+            raise LumoAuthConfigError(
+                "LumoAuth cannot add its middleware to this FastMCP server: server.middleware is not "
+                "a list. Pass middleware=[auth.tool_policy()] to FastMCP(...)."
+            )
         if self._runtime_client is None:
             # Without a server key there is no policy to add. An approval is
             # still redeemed before its tool runs, which needs no key.
-            if not has_policy and not any(isinstance(item, ApprovalRedeemer) for item in middleware):
+            if not protected:
                 middleware.insert(0, self.approval_redeemer())
+            self._server = server
             return
         if not has_policy:
             middleware.insert(0, self.tool_policy())
+        self._server = server
         self._policy_attached = True
+
+    def _log_not_attached(self, exc: Exception) -> None:
+        if not self._no_server_logged:
+            self._no_server_logged = True
+            logger.error("Every request is refused: %s", exc)
 
     async def _on_startup(self, app: Any) -> None:
         """Run once the server's own start-up is complete: report the tools, print the summary."""
@@ -1148,7 +1193,16 @@ class LumoAuthProvider(AuthProvider):
         # Verify against the spelling of the resource found in the token, if
         # it is one LumoAuth would match; the verifier checks it again.
         verifier = self._verifier_for(audiences[0] if audiences else self.resource)
-        return verifier.verify(token, dpop=dpop)
+        claims = verifier.verify(token, dpop=dpop)
+        bound = claims.claims.get("cnf")
+        if bound is not None and not (isinstance(bound, dict) and isinstance(bound.get("jkt"), str)):
+            # Bound to a key or a certificate that this server cannot check.
+            # It must not pass as a token that anyone may present.
+            raise LumoAuthTokenError(
+                "the access token is bound to a key that this server cannot check (cnf without jkt)",
+                "TOKEN_BINDING_UNSUPPORTED",
+            )
+        return claims
 
     def _verifier_for(
         self, resource: str, *, require_dpop_override: Optional[bool] = None
@@ -1162,7 +1216,7 @@ class LumoAuthProvider(AuthProvider):
             verifier = AccessTokenVerifier(
                 self.issuer,
                 resource,
-                fetch=self._fetch,
+                fetch=self._get_json,
                 clock_skew=self._clock_skew,
                 require_dpop=req_dpop,
                 replay_cache=self._replay_cache,
@@ -1254,20 +1308,7 @@ class LumoAuthProvider(AuthProvider):
     def _get_json(self, url: str) -> Any:
         if self._fetch is not None:
             return self._fetch(url)
-        import requests
-
-        try:
-            response = requests.get(
-                url, headers={"Accept": "application/json"}, timeout=10, verify=self._verify_tls
-            )
-        except requests.RequestException as exc:
-            raise LumoAuthNetworkError(f"cannot reach LumoAuth at {url}: {exc}", exc) from exc
-        if response.status_code != 200:
-            raise LumoAuthConfigError(f"LumoAuth answered HTTP {response.status_code} for {url}")
-        try:
-            return response.json()
-        except ValueError as exc:
-            raise LumoAuthConfigError(f"LumoAuth sent invalid JSON for {url}") from exc
+        return read_json_document(url, verify_tls=self._verify_tls)
 
     # ── Per-tool authorization & Token Vault ──────────────────────────
 

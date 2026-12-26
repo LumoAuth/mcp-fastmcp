@@ -36,7 +36,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Tuple
 
-from lumoauth.errors import LumoAuthTokenError
+from lumoauth.errors import LumoAuthConfigError, LumoAuthTokenError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -151,6 +151,10 @@ def parse_rpc(body: bytes) -> RpcPeek:
         method = message["method"]
         if not isinstance(method, str):
             return UNKNOWN_RPC
+        if method == "tasks/update":
+            # The next step of a background task: its tool runs again.
+            calls.append(None)
+            continue
         if method != "tools/call":
             continue
         params = message.get("params")
@@ -214,7 +218,7 @@ class RequestAuth:
 
     method: str
     url: str
-    proof: Optional[str]
+    proof: Optional[str] = field(repr=False)
     scheme: Optional[str]
     failure: Optional[LumoAuthTokenError] = None
     traceparent: Optional[str] = None
@@ -224,7 +228,7 @@ class RequestAuth:
     outbound_traceparent: Optional[str] = None
     #: The provider that serves the request.
     provider: Optional[Any] = field(default=None, repr=False, compare=False)
-    jit_token: Optional[str] = None
+    jit_token: Optional[str] = field(default=None, repr=False)
     jit_failure: Optional[Any] = None
     #: ``(status, error, description)`` that replaces the 401 of a request the
     #: provider refuses for another reason than the token.
@@ -371,6 +375,13 @@ def _json_body(error: str, description: str) -> bytes:
 _UNAVAILABLE = (503, "temporarily_unavailable", "The access token cannot be checked right now.")
 
 
+_NOT_PROTECTED = (
+    503,
+    "server_not_configured",
+    "This MCP server is not fully configured. The cause is in the server's log.",
+)
+
+
 async def _answer(send: Send, status: int, error: str, description: str) -> None:
     body = _json_body(error, description)
     await send(
@@ -396,6 +407,14 @@ class LumoAuthHttpMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
+            try:
+                self.provider._attach(scope.get("app"))
+            except LumoAuthConfigError as exc:
+                # The server's own start-up has not run. Without this message a
+                # web server could take the error for "no lifespan" and serve.
+                await receive()
+                await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                raise
             await self.app(scope, receive, self._lifespan_send(send, scope))
             return
         if scope["type"] != "http":
@@ -403,7 +422,13 @@ class LumoAuthHttpMiddleware:
             return
 
         provider = self.provider
-        provider._attach(scope.get("app"))
+        try:
+            provider._attach(scope.get("app"))
+        except LumoAuthConfigError as exc:
+            # A server whose start-up did not run. Nothing is served unprotected.
+            provider._log_not_attached(exc)
+            await _answer(send, *_NOT_PROTECTED)
+            return
         headers: List[Tuple[bytes, bytes]] = list(scope.get("headers") or [])
         scheme, token = parse_authorization(_header(headers, b"authorization"))
 
@@ -432,10 +457,13 @@ class LumoAuthHttpMiddleware:
             body=body,
         )
         scope = {**scope, SCOPE_KEY: state}
+        # FastMCP passes the headers of a request on to a proxied server. The
+        # approval is for this server, which holds it in the state from here on.
+        rewritten = [(k, v) for (k, v) in headers if k.lower() != b"x-lumoauth-jit-token"]
         if scheme == "DPoP" and token:
-            rewritten = [(k, v) for (k, v) in headers if k.lower() != b"authorization"]
+            rewritten = [(k, v) for (k, v) in rewritten if k.lower() != b"authorization"]
             rewritten.append((b"authorization", b"Bearer " + token.encode("latin-1")))
-            scope["headers"] = rewritten
+        scope["headers"] = rewritten
 
         reset = current_request_auth.set(state)
         try:

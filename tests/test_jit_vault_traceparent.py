@@ -363,7 +363,7 @@ def test_provider_vault_token_inside_tool_and_caching():
         tok1 = provider.vault_token("conn_github")
         tok2 = provider.vault_token("conn_github")  # should hit cache
         return {
-            "token": str(tok1),
+            "token": tok1.access_token,
             "same": tok1.access_token == tok2.access_token,
             "user_id": tok1.user_id,
             "scopes": list(tok1.scopes),

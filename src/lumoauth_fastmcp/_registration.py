@@ -119,10 +119,10 @@ def fetch_registration(
 
     import requests
 
+    from lumoauth_fastmcp._http import get_document
+
     try:
-        response = requests.get(
-            url, headers={"Accept": "application/json"}, timeout=timeout, verify=verify_tls
-        )
+        response = get_document(url, timeout=timeout, verify_tls=verify_tls)
     except requests.RequestException as exc:
         raise LumoAuthNetworkError(f"cannot reach LumoAuth at {url}: {exc}", exc) from exc
 

@@ -13,7 +13,7 @@
 
 [![lumoauth-fastmcp on PyPI](https://img.shields.io/badge/pypi-lumoauth--fastmcp-111)](https://pypi.org/project/lumoauth-fastmcp/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-111)](#requirements)
-[![FastMCP 4.1+](https://img.shields.io/badge/fastmcp-4.1%2B-111)](https://gofastmcp.com)
+[![FastMCP 4.2.8+](https://img.shields.io/badge/fastmcp-4.2.8%2B-111)](https://gofastmcp.com)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-111)](#license)
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Server key](#the-server-key) · [Stop checks](#how-fast-a-stop-takes-effect) · [Tool pinning](#tool-pinning) · [Who is calling](#who-is-calling) · [Scopes and callers](#scopes-and-callers) · [Step-up approval (JIT)](#step-up-approval-for-sensitive-tools-jit) · [Token Vault](#calling-third-party-apis-with-token-vault) · [Per-tool policy](#per-tool-policy-from-lumoauth) · [Tracing](#distributed-tracing-traceparent) · [Reports](#what-the-package-reports-to-lumoauth) · [Troubleshooting](#troubleshooting) · [Docs](https://docs.lumoauth.dev/mcp/)
@@ -525,6 +525,18 @@ def refund(invoice_id: str, amount: str) -> str:
 
 Write the amount as a decimal string such as `"50.00"`. The package also accepts a number and writes it without an exponent. A value that is not an amount rejects the call before LumoAuth is asked. `ensure_jit` takes `amount_of` too, as a function or as the amount itself. `auth.tool_policy(amount_of={"refund": refund_amount})` sets it for a `jit=` rule and for a tool with the effect `ask`.
 
+### When a tool calls another tool
+
+A tool can call other tools of the server with `ctx.fastmcp.call_tool(name, arguments)`, and so can a search transform, a resource or a prompt. LumoAuth decides each of these calls as a call of the tool that runs, with its own arguments. The caller needs a grant for that tool, the tool's limits count, and its definition must be approved. An approval of the first call never covers the call inside it. For an inner tool that needs an approval, the agent needs an approval for that exact inner call.
+
+- **Mounted servers.** A call that FastMCP passes on to a mounted server is still the same call. Its approval is redeemed once, for the tool name that the client sent. The `require_jit` checks of the mounted tool apply.
+- **Proxied servers.** Behind `create_proxy(...)` the call is a request of its own, so `require_jit` in the proxied server rejects it. Name the rule on your server instead, with `auth.tool_policy(jit={...})`. The package removes the `X-LumoAuth-Jit-Token` header before FastMCP can pass it on. The package needs FastMCP 4.2.8 or later, because earlier releases pass the caller's `Authorization` header on to a remote server.
+- **Background tasks.** `require_jit` and `jit=` redeem the approval before the task starts. `ensure_jit` inside a background task rejects, because the request with the approval is over.
+- **Calls without the middleware.** `call_tool(..., run_middleware=False)` and `tool.run(...)` skip the policy. A `require_jit` check of another tool rejects such a call.
+- **Tools behind a search transform** are not in the first tool list. With tool pinning under `enforce`, an administrator approves each of them after its first use.
+
+Put `auth.tool_policy()` first when you name your own `middleware=[...]`, so that no other middleware answers a call before it.
+
 ### Keeping the tool visible for automatic agent step-up
 
 If you want agents to see the tool in `tools/list` with their normal MCP token and receive the `insufficient_authorization_details` step-up hint when they call `tools/call`, either call `ensure_jit(...)` inside the tool body or configure `jit=` on `auth.tool_policy()`. With a server key you can also give the tool the effect `ask` in LumoAuth, which needs no code (see [Per-tool policy](#per-tool-policy-from-lumoauth)):
@@ -615,7 +627,9 @@ def create_github_issue(repo: str, title: str) -> dict:
 - **Autonomous agent (`caller.is_agent` without delegation):** Requests the agent's own connection token.
 - **Explicit override:** Pass `auth.vault_token("conn_github_prod", user_id="...")` to request a specific user's grant.
 
-Returned `VaultToken` objects are cached in memory until 30 seconds before `expires_at` (`auth.vault(cache_ttl=60.0)`), so calling `vault_token()` multiple times in one turn does not make repeated network trips.
+Returned `VaultToken` objects are kept in memory for 60 seconds at most, and never after 30 seconds before `expires_at`. Several calls of `vault_token()` in one turn then need one request. A connection that you revoke in LumoAuth stops working on your server within 60 seconds. `auth.vault(cache_ttl=...)` sets a shorter time, and `cache_ttl=0` keeps no token.
+
+`str()` and `repr()` of a `VaultToken` leave the token out, so that it cannot reach a log by accident. Use `gh_token.headers()` or `gh_token.access_token`.
 
 ## Per-tool policy from LumoAuth
 
@@ -747,7 +761,7 @@ The second kind is the outcome of a tool call that LumoAuth allowed. LumoAuth ga
 | --- | --- |
 | `action_id` | The ID that LumoAuth gave to its decision for the call. |
 | `tool` | The tool's name. |
-| `outcome` | `succeeded`, `failed` (the tool raised an error or returned one) or `not_run` (a later check rejected the call). |
+| `outcome` | `succeeded`, `failed` (the tool raised an error or returned one) or `not_run` (a later check rejected the call). A call that starts a background task has no report. |
 | `duration_ms` | How long the tool ran, in milliseconds. Absent for `not_run`. |
 | `error_code` | A short class of the failure, such as `exception`, `tool_error`, `timeout` or `approval_used`. |
 | `traceparent` | The trace context of the call. |
@@ -835,7 +849,10 @@ The earlier names `AGENT_CLIENT_ID` and `AGENT_CLIENT_SECRET` still work. The pr
 | `401` with `The access token is no longer active` | The agent, the user, the application or the token was stopped in LumoAuth. | Reactivate the agent, the user or the application in LumoAuth, then sign in again. |
 | `503` `server_disabled` | The MCP server is inactive or suspended in LumoAuth. | Activate it. The server follows within 60 seconds. |
 | `503` `server_not_configured` with `This MCP server's registration needs its server key` | **Per-tool grants** is on, which is the starting value of a new server, and the server has no key. | Set `LUMOAUTH_MCP_SERVER_KEY` and restart the server, or switch **Per-tool grants** off on the MCP server's page. |
-| `503` `server_not_configured` with `This MCP server is not fully configured` | LumoAuth no longer accepts the server key. | Click **Create server key** on the **Server key** page and restart the server with the new key. |
+| `503` `server_not_configured` with `This MCP server is not fully configured` | LumoAuth no longer accepts the server key, or the package cannot add its middleware. The server's log names the cause. | For the key, click **Create server key** on the **Server key** page and restart the server with the new key. For the middleware, see the next row. |
+| `LumoAuth cannot find the FastMCP server behind this app` at start-up | The app was not made by `FastMCP.http_app()`, so the package cannot add tool pinning and the per-tool policy. | Put `auth.tool_policy()` first in `middleware=[...]` of `FastMCP(...)`. |
+| `… is empty. Leave it out when there is none.` at start-up | An option such as `client_secret=""` has no value. | Leave the option out, or pass the value. |
+| `… holds a line break, another control character …` at start-up | The credential was read with an extra character, often the line break at the end of a file. | Remove the character, for example with `.strip()`. |
 | `This approval was used already` or `The approval is for another call` | LumoAuth [redeems an approval](#one-approval-one-call) for one exact call, as often as the approval allows. | The agent asks for a new approval. The message ends with the hint for that request. |
 | `LumoAuth did not confirm the approval, so the tool was not run.` | The redeem step got no confirmation from LumoAuth within 5 seconds. | Try again. If it stays, read the server's log and check that the server reaches LumoAuth. |
 | `The approval is for an amount, and this MCP server did not state the amount of the call` | The approval has an amount, and the tool names none. | Add `amount_of=` to the tool's `require_jit`, `ensure_jit` or `tool_policy`. See [One approval, one call](#one-approval-one-call). |
@@ -858,7 +875,7 @@ The [MCP documentation](https://docs.lumoauth.dev/mcp/) explains how LumoAuth us
 
 ## Requirements
 
-Python 3.10 or later. The package installs FastMCP 4 (4.1 or later) and the LumoAuth Python SDK 1.6 or later with its `verify` extra.
+Python 3.10 or later. The package installs FastMCP 4 (4.2.8 or later) and the LumoAuth Python SDK 1.6 or later with its `verify` extra.
 
 ## Development
 

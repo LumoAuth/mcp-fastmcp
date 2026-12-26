@@ -568,11 +568,11 @@ def test_the_default_sender_follows_no_redirect(monkeypatch):
         def json(self) -> Any:
             return {"redeemed": True}
 
-    def fake_request(method: str, url: str, **options: Any) -> Answer:
+    def fake_request(self: Any, method: str, url: str, **options: Any) -> Answer:
         seen.append((method, url, options))
         return Answer()
 
-    monkeypatch.setattr(requests, "request", fake_request)
+    monkeypatch.setattr(requests.Session, "request", fake_request)
     answer = Redeemer(lambda: ISSUER).redeem("a-token", "0" * 64)
     assert not answer.redeemed and answer.reason == "approval_not_confirmed"
     (method, url, options) = seen[0]

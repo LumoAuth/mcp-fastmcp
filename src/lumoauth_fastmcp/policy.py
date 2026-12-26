@@ -70,6 +70,7 @@ from lumoauth_fastmcp._asgi import (
     current_traceparent,
     outbound_traceparent,
 )
+from lumoauth_fastmcp._http import checked_secret, secure_client
 from lumoauth_fastmcp._pins import ToolEntry, tool_entry, uses_dereference
 from lumoauth_fastmcp._redeem import (
     AmountOf,
@@ -78,8 +79,9 @@ from lumoauth_fastmcp._redeem import (
     approval_details,
     current_call,
     limit_text,
+    listing_tools,
 )
-from lumoauth_fastmcp._runtime import Decision, RuntimeClient, RuntimeConfig
+from lumoauth_fastmcp._runtime import Decision, RuntimeClient, RuntimeConfig, plain_text, visible_name
 from lumoauth_fastmcp._stop import (
     INACTIVE,
     NOT_CONFIGURED,
@@ -158,7 +160,12 @@ def _acts_as_agent(caller: AccessTokenClaims) -> bool:
 
 
 class ClientCredentialsToken:
-    """A cached client-credentials access token, usable as a ``token_provider``."""
+    """A cached client-credentials access token, usable as a ``token_provider``.
+
+    The *client* gets a session of this package, which follows no redirect:
+    the request holds the client secret, and every release of the SDK must
+    send it to LumoAuth only.
+    """
 
     def __init__(
         self,
@@ -169,9 +176,9 @@ class ClientCredentialsToken:
         scopes: Sequence[str] = (MCP_AUTHORIZE_SCOPE,),
         leeway: float = 60.0,
     ) -> None:
-        self._client = client
+        self._client = secure_client(client)
         self._client_id = client_id
-        self._client_secret = client_secret
+        self._client_secret = checked_secret(client_secret, "client_secret")
         self._scopes = list(scopes)
         self._leeway = leeway
         self._token: Optional[str] = None
@@ -255,6 +262,26 @@ def _tool_approval_rules(tool: Any) -> Tuple[List[List[Dict[str, Any]]], List[Am
     return rules, sources
 
 
+def _call_approval_rules(call: CallState) -> Tuple[List[List[Dict[str, Any]]], List[AmountOf]]:
+    """:func:`_tool_approval_rules` for every tool that runs *call*, each rule once."""
+    rules: List[List[Dict[str, Any]]] = []
+    sources: List[AmountOf] = []
+    for tool in call.tools:
+        more_rules, more_sources = _tool_approval_rules(tool)
+        rules += [rule for rule in more_rules if rule not in rules]
+        sources += [source for source in more_sources if source not in sources]
+    return rules, sources
+
+
+async def _list_tools(context: MiddlewareContext[Any], call_next: Callable[[Any], Any]) -> Sequence[Tool]:
+    """Read a tool list. The approval checks then decide what is shown and redeem nothing."""
+    token = listing_tools.set(True)
+    try:
+        return await call_next(context)
+    finally:
+        listing_tools.reset(token)
+
+
 async def _resolve_tool(context: MiddlewareContext[Any]) -> Optional[Tool]:
     """The tool that this call would run, as FastMCP resolves it for this caller.
 
@@ -280,10 +307,104 @@ async def _resolve_tool(context: MiddlewareContext[Any]) -> Optional[Tool]:
 
             hashed = parse_hashed_backend_name(name)
             if hashed is not None:
-                tool = await server.get_tool_by_hash(hashed[0], hashed[1], version=version)
+                # FastMCP 4.1 takes no version here.
+                options = {"version": version} if version is not None else {}
+                tool = await server.get_tool_by_hash(hashed[0], hashed[1], **options)
         except Exception:
             tool = None
     return tool
+
+
+#: Deeper than any real chain of mounted servers and transforms.
+_MAX_TOOL_CHAIN = 16
+
+
+async def _resolve_call(context: MiddlewareContext[Any], call: CallState) -> Optional[Tool]:
+    """:func:`_resolve_tool`, and note in *call* which tools and servers will run it.
+
+    A mounted server resolves the tool again under its own name, with its own
+    checks. Those tools are followed here, so that an approval rule of a
+    mounted tool is met and redeemed for the call that the client made.
+    """
+    tool = await _resolve_tool(context)
+    if tool is None:
+        return None
+    # A tool can be addressed by another name than the one it is listed
+    # under. Every rule is about the listed name.
+    call.name = tool.name
+    fastmcp_context = context.fastmcp_context
+    call.servers = [fastmcp_context.fastmcp] if fastmcp_context is not None else []
+    call.tools, call.passed_on = [tool], []
+    current: Any = tool
+    while len(call.tools) < _MAX_TOOL_CHAIN:
+        parent = getattr(current, "parent_tool", None)
+        mounted, name = getattr(current, "_server", None), getattr(current, "_original_name", None)
+        if parent is not None:
+            current = parent
+        elif mounted is not None and isinstance(name, str) and hasattr(mounted, "get_tool"):
+            call.servers.append(mounted)
+            call.passed_on.append((mounted, name))
+            current = await _tool_of_mounted(mounted, name, getattr(current, "version", None))
+            if current is None:
+                break  # the mounted server has no such tool for this caller, and will say so
+        else:
+            break
+        call.tools.append(current)
+    return tool
+
+
+async def _tool_of_mounted(server: Any, name: str, version: Optional[str]) -> Optional[Tool]:
+    from fastmcp.server.context import Context
+    from fastmcp.utilities.versions import VersionSpec
+
+    async with Context(fastmcp=server):
+        return await server.get_tool(name, version=VersionSpec(eq=version) if version else None)
+
+
+def _call_state(context: MiddlewareContext[Any]) -> CallState:
+    """The state of the call in *context*.
+
+    A tool can call other tools. Each of those calls has a state of its own:
+    it is decided, redeemed and reported as the tool that runs, with its own
+    arguments. Only a mounted server that receives the client's call shares
+    the approvals that were redeemed for it.
+    """
+    name, arguments = context.message.name, context.message.arguments or {}
+    dispatch = context.fastmcp_context
+    outer = current_call.get()
+    if outer is not None and dispatch is not None:
+        if (
+            outer.dispatch is dispatch
+            and name == outer.message_name
+            and dict(arguments) == dict(outer.arguments)
+        ):
+            return outer  # another middleware of this server already has the call
+        same = outer.nested(dispatch.fastmcp, name, arguments)
+        if same is not None:
+            same.dispatch = dispatch
+            return same
+        if outer.dispatch is not dispatch:
+            outer.made_calls = True
+    return CallState(name, arguments, dispatch=dispatch)
+
+
+def _refuse_without_key(provider: Any) -> None:
+    """The registration needs the server key and there is none: no tool runs, whoever calls it."""
+    if getattr(provider, "_key_required", False):
+        from lumoauth_fastmcp.provider import KEY_REQUIRED_MESSAGE
+
+        raise AuthorizationError(KEY_REQUIRED_MESSAGE)
+
+
+def _in_background_task() -> bool:
+    """Whether this is a background task that an authenticated caller started."""
+    try:
+        from fastmcp_tasks.context import get_task_context
+    except ImportError:
+        return False
+    task = get_task_context()
+    # No scope: the task came from a client without an OAuth step.
+    return task is not None and task.task_scope is not None
 
 
 async def _redeem_for_call(
@@ -366,8 +487,11 @@ async def _run_and_report(
     try:
         result = await run()
     except (AuthorizationError, NotFoundError, ValidationError) as exc:
-        # A check of the tool, its arguments, or a redeem said no: the tool did not do its work.
-        report("not_run", _refusal_code(exc, call), timed=False)
+        if call.made_calls:
+            report("failed", "exception")  # the tool ran, and a call that it made was refused
+        else:
+            # A check of the tool, its arguments, or a redeem said no: the tool did not do its work.
+            report("not_run", _refusal_code(exc, call), timed=False)
         raise
     except Exception as exc:
         report("failed", "timeout" if _is_timeout(exc) else "exception")
@@ -375,6 +499,8 @@ async def _run_and_report(
     except BaseException:
         report("failed", "cancelled")
         raise
+    if not isinstance(result, ToolResult) and getattr(result, "task_id", None):
+        return result  # a background task has started: what becomes of it is not known here
     if getattr(result, "is_error", False):
         report("failed", "tool_error")
     else:
@@ -394,26 +520,34 @@ class ApprovalRedeemer(Middleware):
     def __init__(self, provider: Any = None) -> None:
         self._provider = provider
 
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        return await _list_tools(context, call_next)
+
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        if current_call.get() is not None:
+        _refuse_without_key(self._provider)
+        call = _call_state(context)
+        if call is current_call.get():
             return await call_next(context)  # a LumoToolPolicy further out has the call
-        call = CallState(context.message.name, context.message.arguments or {})
         token = current_call.set(call)
         try:
             caller = current_caller()
             if caller is not None:
                 call.deferred = True
-                tool = await _resolve_tool(context)
+                tool = await _resolve_call(context, call)
                 fastmcp_context = context.fastmcp_context
                 if tool is None and fastmcp_context is not None and fastmcp_context.fastmcp is not None:
                     # FastMCP would say the same next. Saying it here means
                     # that no tool runs whose checks this step did not see.
-                    raise NotFoundError(f"Unknown tool: {call.name!r}")
-                rules, sources = _tool_approval_rules(tool)
+                    raise NotFoundError(f"Unknown tool: {visible_name(call.name)!r}")
+                rules, sources = _call_approval_rules(call)
                 call.amount_sources = list(sources)
                 await _redeem_for_call(self._provider, caller, call, rules, sources)
                 call.deferred = False
@@ -546,7 +680,7 @@ class LumoToolPolicy(Middleware):
             )
             cid = client_id or getattr(provider, "client_id", None) or env.get("LUMOAUTH_MCP_CLIENT_ID")
             secret = (
-                client_secret
+                checked_secret(client_secret, "client_secret")
                 or getattr(provider, "client_secret", None)
                 or env.get("LUMOAUTH_MCP_CLIENT_SECRET")
             )
@@ -564,7 +698,9 @@ class LumoToolPolicy(Middleware):
                 )
             self._tokens = ClientCredentialsToken(LumoAuth(base_url=base, org_id=org), cid, secret)
             client = LumoAuth(base_url=base, org_id=org, token_provider=self._tokens)
-        self._client = client
+        self._client = secure_client(client) if isinstance(client, LumoAuth) else client
+        if provider is not None:
+            provider._own_middleware = True
 
     # ── Decisions ─────────────────────────────────────────────────────
 
@@ -619,10 +755,16 @@ class LumoToolPolicy(Middleware):
             )
         except LumoAuthValidationError as exc:
             # A name LumoAuth cannot hold a policy for (too long, '/', ':' …).
-            logger.warning("LumoAuth cannot authorize tool %r: %s", tool, exc)
+            logger.warning(
+                "LumoAuth cannot authorize tool %r: %s", visible_name(tool), plain_text(str(exc))
+            )
             decision = Decision(allowed=False)
         except LumoAuthError as exc:
-            logger.warning("LumoAuth tool authorization failed for %r, refusing: %s", tool, exc)
+            logger.warning(
+                "LumoAuth tool authorization failed for %r, refusing: %s",
+                visible_name(tool),
+                plain_text(str(exc)),
+            )
             return Decision(allowed=False)
         if approval is None:
             if decision.allowed:
@@ -786,7 +928,8 @@ class LumoToolPolicy(Middleware):
 
     async def _current_tool(self, context: MiddlewareContext[mt.CallToolRequestParams]) -> Optional[Tool]:
         """The tool that this call would run, as FastMCP resolves it for this caller."""
-        return await _resolve_tool(context)
+        call = current_call.get()
+        return await (_resolve_tool(context) if call is None else _resolve_call(context, call))
 
     # ── The decision for one tools/call ───────────────────────────────
 
@@ -817,14 +960,21 @@ class LumoToolPolicy(Middleware):
         call = current_call.get()
         #: Every approval rule that this call had to meet, and did.
         rules: List[Sequence[Mapping[str, Any]]] = []
-        tool: Optional[Tool] = None
-        resolved = False
+        shown = visible_name(name)
         # 1. Caller
         caller = current_caller()
         if caller is None:
-            if not _has_http_request():
+            if not _has_http_request() and not _in_background_task():
                 return  # stdio and in-memory clients have no OAuth step
-            raise AuthorizationError(f"Authorization failed for tool '{name}': no verified caller")
+            raise AuthorizationError(f"Authorization failed for tool '{shown}': no verified caller")
+
+        def decided(step: str) -> bool:
+            """Whether *step* was done for this call; it is from now on."""
+            if call is None or self._provider is None:
+                return False
+            done = (id(self._provider), step) in call.decided
+            call.decided.add((id(self._provider), step))
+            return done
 
         config: Optional[RuntimeConfig] = None
         if self._runtime is not None:
@@ -836,9 +986,12 @@ class LumoToolPolicy(Middleware):
                 if reason:
                     self._record(reason, name)
                 raise AuthorizationError(message)
+        tool = await self._current_tool(context)
+        if tool is not None:
+            name = tool.name
+            shown = visible_name(name)
+        if self._runtime is not None and not decided("definition and token"):
             server = self._server_of(context)
-            tool = await self._current_tool(context)
-            resolved = True
             entry: Optional[ToolEntry] = (
                 tool_entry(tool, dereference=uses_dereference(server)) if tool is not None else None
             )
@@ -847,19 +1000,21 @@ class LumoToolPolicy(Middleware):
             # 2. Pin
             if entry is not None:
                 pins.observe(entry)
-                await pins.sync(server)
+                # The inventory is the list of the server that clients reach,
+                # also when a mounted server asks here.
+                await pins.sync(getattr(provider, "_server", None) or server)
                 unapproved = pins.withheld_reason(entry)
                 if unapproved is not None:
                     pins.note_unapproved(entry, unapproved)
                     if pins.enforcing:
                         self._record("tool_not_approved", name)
                         raise AuthorizationError(
-                            f"Tool '{name}' is not approved yet: its definition is new or "
+                            f"Tool '{shown}' is not approved yet: its definition is new or "
                             "changed. An administrator approves it in LumoAuth."
                         )
             elif pins.enforcing:
                 # No definition, so nothing that could have been approved.
-                raise AuthorizationError(f"Unknown tool: {name!r}")
+                raise AuthorizationError(f"Unknown tool: {shown!r}")
 
             # 3. Stop check
             stop = provider._stop
@@ -867,7 +1022,7 @@ class LumoToolPolicy(Middleware):
                 access_token = get_access_token()
                 if access_token is None:
                     raise AuthorizationError(
-                        f"Authorization failed for tool '{name}': no verified caller"
+                        f"Authorization failed for tool '{shown}': no verified caller"
                     )
                 strict = not pins.read_only(name, entry)
                 result = await anyio.to_thread.run_sync(
@@ -883,7 +1038,7 @@ class LumoToolPolicy(Middleware):
                     if result.verdict == INACTIVE:
                         self._record("token_inactive", name)
                         raise AuthorizationError(
-                            f"Authorization failed for tool '{name}': the access token is no "
+                            f"Authorization failed for tool '{shown}': the access token is no "
                             "longer active"
                         )
                     if result.verdict == NOT_CONFIGURED:
@@ -892,12 +1047,12 @@ class LumoToolPolicy(Middleware):
                     raise AuthorizationError(UNREACHABLE_MESSAGE)
 
         # 4. Policy
-        if self._policy_applies(config):
+        if self._policy_applies(config) and not decided("policy"):
             effect = self._effect(name, config)
             if effect == "block":
                 self._record("tool_blocked", name)
                 raise AuthorizationError(
-                    f"Authorization failed for tool '{name}': blocked by policy"
+                    f"Authorization failed for tool '{shown}': blocked by policy"
                 )
             if effect == "ask" and _acts_as_agent(caller):
                 # An agent needs a person's approval for this tool. The refusal
@@ -924,13 +1079,11 @@ class LumoToolPolicy(Middleware):
                 rules.append(jit_required)
 
             # 6. Redeem
-            if not resolved:
-                tool = await self._current_tool(context)
             if tool is None and self._server_of(context) is not None:
                 # FastMCP has no such tool for this caller and would say so
                 # next. Saying it here spends no approval on a call that
                 # cannot run, and no tool runs that this step did not see.
-                raise NotFoundError(f"Unknown tool: {name!r}")
+                raise NotFoundError(f"Unknown tool: {shown!r}")
             await self._redeem(caller, name, arguments, rules=rules, tool_object=tool)
         except (AuthorizationError, NotFoundError) as exc:
             self._not_run(call, exc)
@@ -948,7 +1101,7 @@ class LumoToolPolicy(Middleware):
                 limit_id=decision.limit_id,
             )
         return AuthorizationError(
-            f"Authorization failed for tool '{name}': LumoAuth policy does not allow this caller"
+            f"Authorization failed for tool '{visible_name(name)}': LumoAuth policy does not allow this caller"
         )
 
     @staticmethod
@@ -1018,7 +1171,9 @@ class LumoToolPolicy(Middleware):
         call = current_call.get()
         if call is None:
             call = CallState(tool, arguments)
-        tool_rules, tool_sources = _tool_approval_rules(tool_object)
+        if tool_object is not None and not call.tools:
+            call.tools = [tool_object]
+        tool_rules, tool_sources = _call_approval_rules(call)
         sources: List[AmountOf] = []
         if tool in self._amount_of:
             sources.append(self._amount_of[tool])
@@ -1033,7 +1188,7 @@ class LumoToolPolicy(Middleware):
         context: MiddlewareContext[mt.ListToolsRequest],
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
-        tools = await call_next(context)
+        tools = await _list_tools(context, call_next)
         if self._runtime is None:
             return await self._legacy_filter(tools)
 
@@ -1058,7 +1213,7 @@ class LumoToolPolicy(Middleware):
         entries = [tool_entry(tool, dereference=dereference) for tool in tools]
         for entry in entries:
             pins.observe(entry)
-        await pins.sync(self._server_of(context))
+        await pins.sync(getattr(provider, "_server", None) or self._server_of(context))
         shown: List[Tool] = []
         for tool, entry in zip(tools, entries):
             unapproved = pins.withheld_reason(entry)
@@ -1114,15 +1269,13 @@ class LumoToolPolicy(Middleware):
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        # One state for the call, whoever started it: a token is redeemed once.
-        outer = current_call.get()
-        call = outer or CallState(context.message.name, context.message.arguments or {})
-        token = current_call.set(call) if outer is None else None
+        _refuse_without_key(self._provider)
+        call = _call_state(context)
+        token = current_call.set(call)
         try:
-            was_deferred, call.deferred = call.deferred, True
+            call.deferred = True
             await self._authorize_call(context, call.name, call.arguments)
-            call.deferred = was_deferred
+            call.deferred = False
             return await _run_and_report(self._provider, call, lambda: call_next(context))
         finally:
-            if token is not None:
-                current_call.reset(token)
+            current_call.reset(token)

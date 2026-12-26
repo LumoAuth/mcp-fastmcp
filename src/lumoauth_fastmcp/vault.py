@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -36,6 +37,7 @@ from lumoauth.errors import (
 from lumoauth.verify import AccessTokenClaims
 
 from lumoauth_fastmcp._asgi import current_traceparent, outbound_traceparent
+from lumoauth_fastmcp._http import SafeSession, checked_secret, path_segment
 from lumoauth_fastmcp.caller import current_caller
 from lumoauth_fastmcp.policy import ClientCredentialsToken
 
@@ -44,9 +46,13 @@ __all__ = ["VaultToken", "LumoVaultClient", "resolve_vault_user_id"]
 
 @dataclass(frozen=True)
 class VaultToken:
-    """Short-lived outbound OAuth access token minted by LumoAuth's Token Vault."""
+    """Short-lived outbound OAuth access token minted by LumoAuth's Token Vault.
 
-    access_token: str
+    ``str()`` and ``repr()`` leave the token out, so that a log line cannot
+    hold it. Read it from :attr:`access_token` or use :meth:`headers`.
+    """
+
+    access_token: str = field(repr=False)
     token_type: str = "Bearer"
     expires_at: Optional[str] = None
     scopes: Tuple[str, ...] = ()
@@ -54,7 +60,7 @@ class VaultToken:
     user_id: Optional[str] = None
 
     def __str__(self) -> str:
-        return self.access_token
+        return repr(self)
 
     def headers(self) -> Dict[str, str]:
         """Authorization header dictionary for outbound requests."""
@@ -67,15 +73,18 @@ def resolve_vault_user_id(
 ) -> Optional[str]:
     """Determine the ``user_id`` to request from the Token Vault.
 
-    - If *explicit_user_id* is provided, returns it.
+    - If *explicit_user_id* is provided, returns it. An empty one is an error:
+      it never means "the agent itself".
     - If *caller* is a human user (``not caller.is_agent``) or a user-delegated
       agent (``caller.is_delegated`` where ``caller.sub`` is the user and
       ``caller.actor`` is the agent), returns ``caller.sub``.
     - If *caller* is an autonomous agent, returns ``None``.
     """
     if explicit_user_id is not None:
-        cleaned = explicit_user_id.strip()
-        return cleaned or None
+        cleaned = explicit_user_id.strip() if isinstance(explicit_user_id, str) else ""
+        if not cleaned:
+            raise LumoAuthValidationError("user_id is empty. Leave it out to use the caller of the tool.")
+        return cleaned
     if caller is None:
         return None
     if not caller.is_agent or caller.is_delegated:
@@ -83,7 +92,15 @@ def resolve_vault_user_id(
     return None
 
 
+#: A vault token is reused for at most this long, whatever its own lifetime:
+#: a connection that is revoked in LumoAuth stops working here within this time.
+MAX_CACHE_TTL = 60.0
+_MAX_CACHED_TOKENS = 1_000
+
+
 def _parse_expiry_epoch(expires_at: Optional[str], default_ttl: float) -> float:
+    """When to stop using a token: after *default_ttl*, or shortly before it expires."""
+    limit = time.monotonic() + max(0.0, default_ttl)
     if isinstance(expires_at, str) and expires_at.strip():
         text = expires_at.strip()
         if text.endswith("Z"):
@@ -94,10 +111,10 @@ def _parse_expiry_epoch(expires_at: Optional[str], default_ttl: float) -> float:
                 dt = dt.replace(tzinfo=timezone.utc)
             remaining = dt.timestamp() - time.time()
             # Keep a 30-second safety margin before actual token expiry.
-            return time.monotonic() + max(0.0, remaining - 30.0)
+            return min(limit, time.monotonic() + max(0.0, remaining - 30.0))
         except ValueError:
             pass
-    return time.monotonic() + max(0.0, default_ttl)
+    return limit
 
 
 class LumoVaultClient:
@@ -116,6 +133,9 @@ class LumoVaultClient:
 
     The MCP server's own client (``LUMOAUTH_MCP_CLIENT_ID``) is for the
     per-tool policy and cannot fetch vault tokens.
+
+    A token is reused for *cache_ttl* seconds, at most 60, and never after
+    30 seconds before it expires. ``cache_ttl=0`` keeps none.
     """
 
     def __init__(
@@ -133,16 +153,16 @@ class LumoVaultClient:
         request_fn: Optional[Callable[[str, str, Dict[str, str], Optional[Dict[str, Any]]], Any]] = None,
     ) -> None:
         self.issuer = issuer.rstrip("/")
-        self.cache_ttl = cache_ttl
+        self.cache_ttl = min(cache_ttl, MAX_CACHE_TTL)
         self._verify_tls = verify_tls
         self._request_fn = request_fn
         self._tokens_helper: Optional[ClientCredentialsToken] = None
 
         if token_provider is not None:
             self._token_provider = token_provider
-        elif agent_token:
-            self._token_provider = lambda: agent_token
-        elif client_id and client_secret and org_id:
+        elif checked_secret(agent_token, "agent_token"):
+            self._token_provider = lambda: str(agent_token)
+        elif client_id and client_secret is not None and checked_secret(client_secret, "client_secret") and org_id:
             # The agent's client credentials. No scope: LumoAuth then grants
             # all of the agent's capabilities, the full credential that the
             # vault asks for.
@@ -161,7 +181,7 @@ class LumoVaultClient:
                 "The MCP client credentials (LUMOAUTH_MCP_CLIENT_ID) are for the per-tool policy only."
             )
 
-        self._cache: Dict[Tuple[str, str], Tuple[float, VaultToken]] = {}
+        self._cache: "OrderedDict[Tuple[str, str], Tuple[float, VaultToken]]" = OrderedDict()
         self._lock = threading.Lock()
 
     def get_token(
@@ -198,7 +218,7 @@ class LumoVaultClient:
             or (active_caller.traceparent if active_caller is not None else None)
             or current_traceparent()
         )
-        url = f"{self.issuer}/agents/me/connections/{conn}/token"
+        url = f"{self.issuer}/agents/me/connections/{path_segment(conn, 'connection_id')}/token"
         payload: Dict[str, Any] = {"user_id": resolved_user} if resolved_user else {}
 
         body = self._send("POST", url, payload, traceparent=tp)
@@ -225,10 +245,20 @@ class LumoVaultClient:
         if self.cache_ttl > 0:
             expiry_mono = _parse_expiry_epoch(expires_at, self.cache_ttl)
             if expiry_mono > time.monotonic():
-                with self._lock:
-                    self._cache[cache_key] = (expiry_mono, vault_token)
+                self._keep(cache_key, expiry_mono, vault_token)
 
         return vault_token
+
+    def _keep(self, key: Tuple[str, str], expires: float, token: VaultToken) -> None:
+        """Cache *token*, and forget the tokens that expired: no secret stays longer than it is used."""
+        now = time.monotonic()
+        with self._lock:
+            for old in [k for k, (until, _token) in self._cache.items() if until <= now]:
+                del self._cache[old]
+            self._cache.pop(key, None)
+            self._cache[key] = (expires, token)
+            while len(self._cache) > _MAX_CACHED_TOKENS:
+                self._cache.popitem(last=False)
 
     def list_connections(self, *, traceparent: Optional[str] = None) -> List[Dict[str, Any]]:
         """List active Token Vault connections available to this agent/server."""
@@ -254,7 +284,9 @@ class LumoVaultClient:
         traceparent: Optional[str] = None,
     ) -> Any:
         for attempt in (0, 1):
-            bearer = self._token_provider()
+            bearer = checked_secret(self._token_provider(), "the agent token")
+            if bearer is None:
+                raise LumoAuthConfigError("token_provider returned no agent token")
             headers: Dict[str, str] = {
                 "Authorization": f"Bearer {bearer}",
                 "Accept": "application/json",
@@ -268,14 +300,17 @@ class LumoVaultClient:
                 status, data = self._request_fn(method, url, headers, payload)
             else:
                 try:
-                    resp = requests.request(
-                        method,
-                        url,
-                        json=payload if payload is not None else None,
-                        headers=headers,
-                        timeout=15,
-                        verify=self._verify_tls,
-                    )
+                    with SafeSession() as session:
+                        resp = session.request(
+                            method,
+                            url,
+                            json=payload if payload is not None else None,
+                            headers=headers,
+                            timeout=15,
+                            verify=self._verify_tls,
+                            # The agent's credential and the user id go to LumoAuth only.
+                            allow_redirects=False,
+                        )
                 except requests.RequestException as exc:
                     raise LumoAuthNetworkError(f"Token Vault request to {url} failed: {exc}", exc) from exc
                 status = resp.status_code
@@ -290,6 +325,14 @@ class LumoVaultClient:
 
             if 200 <= status < 300:
                 return data
+
+            if 300 <= status < 400:
+                raise LumoAuthApiError(
+                    f"LumoAuth answered the Token Vault request with HTTP {status}, a redirect. It is not "
+                    "followed. Configure the final address of LumoAuth.",
+                    code="REDIRECT_REFUSED",
+                    status_code=status,
+                )
 
             msg = (
                 (data.get("error_description") or data.get("message") or data.get("error"))
