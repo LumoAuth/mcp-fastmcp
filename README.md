@@ -665,7 +665,7 @@ LumoAuth suggests the kind from the tool's name and its annotations when an admi
 
 The kinds `execute`, `external` and `admin` use the rule for `write` until an administrator gives them their own rule.
 
-The effect `ask` works on every plan. With the Agent Governance add-on, which the Business plan includes, a person other than the agent's owner approves each call. Without that add-on, the owner of the agent decides each call, and needs the permission `jit.approve` for it. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
+The effect `ask` works on every plan. On the Business plan, which includes separation of duties for agent approvals, a person other than the agent's owner approves each call. On the Developer and Pro plans the owner of the agent may also decide a call, and needs the permission `jit.approve` for it. A call that waits for a person counts as one of the requests that the plan includes each month. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
 
 A later version of LumoAuth may add a kind or an effect. This version of the package reads an unknown kind as `execute` and an unknown effect as `block`.
 
